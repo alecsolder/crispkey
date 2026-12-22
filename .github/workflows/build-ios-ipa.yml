@@ -1,0 +1,45 @@
+name: Build CrispKey iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust & XcodeGen
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          brew install xcodegen
+
+      - name: Run Rust spatial decoder tests & build iOS staticlibs
+        run: |
+          (cd rust-core && cargo test --release)
+          chmod +x scripts/build-ios-rust.sh
+          ./scripts/build-ios-rust.sh
+
+      - name: Build unsigned CrispKey.ipa (ready for SideStore / AltStore / Feather)
+        run: |
+          cd ios
+          xcodebuild \
+            -project CrispKey.xcodeproj \
+            -scheme CrispKey \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/CrispKey.app Payload/
+          zip -qry CrispKey-unsigned.ipa Payload
+
+      - name: Upload CrispKey.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CrispKey-unsigned-ipa
+          path: ios/CrispKey-unsigned.ipa

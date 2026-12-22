@@ -1,0 +1,486 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="CrispKey" />
+  <link rel="manifest" href="manifest.json" />
+  <script>
+    if (location.pathname.endsWith("/crispkey")) {
+      location.replace(location.pathname + "/" + location.search + location.hash);
+    }
+  </script>
+  <title>CrispKey v3 — Personal Tuning Lab &amp; 120Hz iPhone Testbed</title>
+  <style>
+    :root, [data-theme="dark"] {
+      --bg: #0c0d10;
+      --header-bg: #111318;
+      --card: #16181e;
+      --border: #252834;
+      --kbd-bg: #1b1c20;
+      --key-bg: #45464c;
+      --key-special: #2b2c31;
+      --key-border: transparent;
+      --accent: #38bdf8;
+      --emoji-accent: #a78bfa;
+      --emoji-bg: rgba(167, 139, 250, 0.18);
+      --ribbon: rgba(56, 189, 248, 0.88);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --cand-hi: rgba(255, 255, 255, 0.16);
+      --ok: #34d399;
+      --saved: #38bdf8;
+      --bad: #fb7185;
+      --ios-kbd-rows-h: 227px;
+      --ios-kbd-numrows-h: 271px;
+      --ios-chin-h: 75px;
+      --ios-chin-pb: 34px;
+    }
+    [data-theme="oled"] {
+      --bg: #000000;
+      --header-bg: #040406;
+      --card: #08090c;
+      --border: #1d2029;
+      --kbd-bg: #000000;
+      --key-bg: #141519;
+      --key-special: #0b0c0f;
+      --key-border: #272a34;
+      --accent: #38bdf8;
+      --emoji-accent: #c084fc;
+      --emoji-bg: rgba(192, 132, 252, 0.2);
+      --ribbon: rgba(56, 189, 248, 0.92);
+      --text: #ffffff;
+      --muted: #8b95a5;
+      --cand-hi: rgba(56, 189, 248, 0.24);
+      --ok: #34d399;
+      --saved: #38bdf8;
+      --bad: #fb7185;
+    }
+    [data-theme="light"] {
+      --bg: #eef1f6;
+      --header-bg: #ffffff;
+      --card: #ffffff;
+      --border: #d5dbe5;
+      --kbd-bg: #cfd4dd;
+      --key-bg: #ffffff;
+      --key-special: #aeb5c2;
+      --key-border: transparent;
+      --accent: #0284c7;
+      --emoji-accent: #7c3aed;
+      --emoji-bg: rgba(124, 58, 237, 0.13);
+      --ribbon: rgba(2, 132, 199, 0.85);
+      --text: #0f172a;
+      --muted: #475569;
+      --cand-hi: rgba(255, 255, 255, 0.92);
+      --ok: #059669;
+      --saved: #0284c7;
+      --bad: #e11d48;
+    }
+    [data-theme="cyber"] {
+      --bg: #07080a;
+      --header-bg: #0c0e12;
+      --card: #0f1217;
+      --border: #2c2412;
+      --kbd-bg: #0a0c10;
+      --key-bg: #181c23;
+      --key-special: #101318;
+      --key-border: #332914;
+      --accent: #f59e0b;
+      --emoji-accent: #fbbf24;
+      --emoji-bg: rgba(251, 191, 36, 0.18);
+      --ribbon: rgba(245, 158, 11, 0.92);
+      --text: #fcd34d;
+      --muted: #a38b55;
+      --cand-hi: rgba(245, 158, 11, 0.22);
+      --ok: #4ade80;
+      --saved: #38bdf8;
+      --bad: #fb7185;
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+    html {
+      margin: 0; padding: 0; width: 100%; height: var(--app-h, 100%);
+      overflow: hidden; background: var(--bg);
+    }
+    body {
+      position: fixed; top: 0; left: 0; right: 0;
+      height: var(--app-h, 100dvh);
+      margin: 0; padding: 0; width: 100%;
+      overflow: hidden; background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      display: flex; flex-direction: column;
+    }
+    #safe-probe {
+      position: fixed; top: 0; left: 0; width: 0; height: 0; pointer-events: none; visibility: hidden;
+      padding-top: env(safe-area-inset-top, 0px);
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+    header {
+      padding: calc(env(safe-area-inset-top, 6px) + 5px) 10px 5px;
+      display: flex; align-items: center; justify-content: space-between;
+      border-bottom: 1px solid var(--border); background: var(--header-bg);
+      font-size: 11.5px; gap: 6px;
+    }
+    .badge {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 8px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14); color: var(--accent); font-weight: 600;
+      white-space: nowrap;
+    }
+    .metrics { color: var(--muted); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+    .controls {
+      display: flex; gap: 5px; padding: 6px 10px; background: var(--header-bg);
+      border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none;
+    }
+    .controls::-webkit-scrollbar { display: none; }
+    .pill-toggle {
+      padding: 4px 8px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--card); color: var(--muted); font-size: 11.5px; font-weight: 500;
+      cursor: pointer; white-space: nowrap;
+    }
+    .pill-toggle.active {
+      border-color: var(--accent); color: var(--text);
+    }
+    main {
+      flex: 1; padding: 8px 10px; display: flex; flex-direction: column; gap: 7px; min-height: 0; overflow-y: auto;
+    }
+
+    /* Personal Prompt Gauntlet Card */
+    #prompt-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 9px 11px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .prompt-nav {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      font-size: 11.5px; color: var(--muted);
+    }
+    .prompt-nav-btns { display: flex; gap: 5px; align-items: center; }
+    #prompt-words {
+      font-size: 15.5px; line-height: 1.45; display: flex; flex-wrap: wrap; gap: 4px 5px;
+    }
+    .pw { padding: 1px 3px; border-radius: 5px; color: var(--muted); transition: color 0.1s; }
+    .pw.current { color: var(--text); background: rgba(56, 189, 248, 0.16); border-bottom: 2px solid var(--accent); font-weight: 600; }
+    .pw.ok { color: var(--ok); }
+    .pw.saved { color: var(--saved); background: rgba(56, 189, 248, 0.13); font-weight: 500; }
+    .pw.bad { color: var(--bad); text-decoration: underline wavy var(--bad); font-weight: 600; }
+    #prompt-toast {
+      font-size: 11px; color: var(--accent); min-height: 14px; font-variant-numeric: tabular-nums;
+    }
+
+    /* Live Diagnostics Panel */
+    #diag-panel {
+      display: none; flex-direction: column; gap: 7px;
+      background: var(--card); border: 1px solid var(--accent); border-radius: 12px;
+      padding: 10px 11px; font-size: 12px; max-height: 230px; overflow-y: auto;
+    }
+    .diag-header { display: flex; justify-content: space-between; align-items: center; font-weight: 700; }
+    .diag-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+    .diag-stat { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 5px 7px; }
+    .diag-stat b { display: block; font-size: 14px; color: var(--text); }
+    .diag-stat span { font-size: 10.5px; color: var(--muted); }
+    .diag-list { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+    .diag-list b { color: var(--text); }
+
+    .composer-card {
+      flex: 1; min-height: 76px; background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 9px 11px; display: flex; flex-direction: column; overflow-y: auto; position: relative;
+    }
+    .composer-header {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 11px; color: var(--muted); margin-bottom: 5px; gap: 6px;
+    }
+    .mini-actions { display: flex; gap: 4px; align-items: center; }
+    .mini-btn {
+      border: 1px solid var(--border); background: transparent; color: var(--accent);
+      border-radius: 6px; padding: 2px 6px; font-size: 11px; font-weight: 600; cursor: pointer;
+    }
+    #editor {
+      flex: 1; font-size: 17px; line-height: 1.42; white-space: pre-wrap; word-break: break-word;
+      color: var(--text);
+    }
+    .caret {
+      display: inline-block; width: 2px; height: 1.15em; background: var(--accent);
+      vertical-align: text-bottom; animation: blink 1s steps(1) infinite;
+    }
+    @keyframes blink { 50% { opacity: 0; } }
+    #bench-banner {
+      display: none; font-size: 11.5px; padding: 6px 10px; border-radius: 9px;
+      background: rgba(56, 189, 248, 0.14); border: 1px solid var(--accent); color: var(--text);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Exact 1:1 iPhone Portrait Keyboard Shell (44pt Candidate Bar + 227pt 4-Row Canvas + 75pt Bottom Chin = 346pt) */
+    .keyboard-shell {
+      flex-shrink: 0;
+      background: var(--kbd-bg);
+      border-radius: 22px 22px 0 0;
+      box-shadow: 0 -1px 0 rgba(255, 255, 255, 0.08);
+      touch-action: none;
+    }
+    .candidate-bar {
+      display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0;
+      padding: 5px 8px 3px; height: 44px; align-items: stretch;
+    }
+    .cand-btn {
+      position: relative;
+      border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text);
+      font-size: 15.5px; font-weight: 400; cursor: pointer;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      display: flex; align-items: center; justify-content: center; gap: 4px;
+    }
+    .cand-btn[data-slot="1"]:not(.primary-auto)::before,
+    .cand-btn[data-slot="2"]:not(.emoji-hint-pill)::before {
+      content: ""; position: absolute; left: 0; top: 22%; height: 56%; width: 1px;
+      background: rgba(255, 255, 255, 0.12);
+    }
+    .cand-btn.primary-auto {
+      background: var(--cand-hi); font-weight: 600;
+    }
+    .cand-btn.emoji-hint-pill {
+      background: var(--emoji-bg); border-color: var(--emoji-accent);
+      color: var(--text); font-size: 13px; font-weight: 600;
+    }
+
+    /* Unmistakable Slack-Style Emoji Search HUD (replaces candidate-bar during ::query, exact 44px height) */
+    #emoji-hud {
+      display: none; align-items: center; gap: 5px;
+      padding: 5px 10px 3px; height: 44px;
+      border-radius: 22px 22px 0 0;
+      background: linear-gradient(90deg, var(--emoji-bg), transparent);
+      border-bottom: 1px solid var(--emoji-accent);
+      overflow-x: auto; scrollbar-width: none;
+    }
+    #emoji-hud::-webkit-scrollbar { display: none; }
+    .ehud-query {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 4px 8px; border-radius: 8px;
+      background: var(--card); border: 1.5px solid var(--emoji-accent);
+      color: var(--emoji-accent); font-size: 13px; font-weight: 700;
+      white-space: nowrap;
+    }
+    .ehud-chip {
+      border: 1px solid var(--border); border-radius: 8px; background: var(--key-bg);
+      color: var(--text); padding: 3px 8px; font-size: 16px; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; height: 32px;
+    }
+    .ehud-chip.top-hit {
+      background: var(--emoji-bg); border: 1.5px solid var(--emoji-accent);
+      font-weight: 700;
+    }
+    .ehud-chip .ename { font-size: 11.5px; color: var(--text); opacity: 0.9; }
+    .ehud-btn {
+      margin-left: auto; border: 1px solid var(--border); border-radius: 7px;
+      background: var(--key-special); color: var(--muted); padding: 4px 7px;
+      font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    }
+
+    #kbd-canvas-wrap {
+      position: relative; width: 100%; height: var(--ios-kbd-rows-h, 227px); touch-action: none;
+    }
+    #kbd-canvas-wrap.with-numrow { height: var(--ios-kbd-numrows-h, 271px); }
+    .keycap {
+      position: absolute; border-radius: 8.5px; background: var(--key-bg);
+      border: 1px solid var(--key-border);
+      box-shadow: 0 1px 0 rgba(0, 0, 0, 0.42);
+      display: flex; align-items: center; justify-content: center;
+      font-size: 22px; font-weight: 400; color: var(--text); pointer-events: none;
+    }
+    .keycap.special { background: var(--key-special); font-size: 15.5px; font-weight: 400; }
+    .keycap.shift-on { background: #e2e8f0; color: #0f172a; font-weight: 700; }
+    .keycap.emoji-space-cue {
+      background: var(--emoji-bg) !important;
+      border: 1.5px solid var(--emoji-accent) !important;
+      color: var(--text) !important;
+      font-size: 14px !important;
+      font-weight: 700 !important;
+    }
+    .keycap .sec {
+      position: absolute; top: 1.5px; right: 3.5px; font-size: 8.5px; color: var(--muted); opacity: 0.65;
+    }
+
+    /* Native iOS 75pt Bottom Chin (Emoji bottom-left + Slack :: Search bottom-right above Home Indicator) */
+    .ios-chin {
+      height: var(--ios-chin-h, 75px);
+      padding: 6px 20px var(--ios-chin-pb, 34px);
+      display: flex; align-items: center; justify-content: space-between;
+      touch-action: none;
+    }
+    .chin-icon-btn {
+      border: none; background: transparent; color: #d4d8e2;
+      width: 44px; height: 36px; border-radius: 18px;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 23px; cursor: pointer; padding: 0;
+    }
+    .chin-icon-btn:active { background: rgba(255, 255, 255, 0.12); }
+    #btn-emoji-trigger {
+      border: 1px solid rgba(167, 139, 250, 0.38);
+      background: rgba(167, 139, 250, 0.13);
+      color: var(--emoji-accent);
+      height: 30px; padding: 0 10px; border-radius: 999px;
+      font-size: 12.5px; font-weight: 700; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 4px;
+    }
+    .gutter-expand {
+      position: absolute; top: 30%; height: 40%; border-radius: 10px;
+      background: var(--key-special); border: 1px solid var(--border);
+      color: var(--accent); font-size: 22px; font-weight: 700;
+      display: flex; align-items: center; justify-content: center; cursor: pointer; z-index: 25;
+    }
+    #swipe-canvas {
+      position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 35;
+    }
+    .tap-dot {
+      position: absolute; width: 8px; height: 8px; border-radius: 50%;
+      background: rgba(244, 63, 94, 0.8); border: 1px solid #fff;
+      transform: translate(-50%, -50%); pointer-events: none; z-index: 30;
+    }
+    .calib-dot {
+      position: absolute; width: 7px; height: 7px; border-radius: 50%;
+      background: #10b981; box-shadow: 0 0 6px #10b981;
+      transform: translate(-50%, -50%); pointer-events: none; z-index: 28;
+    }
+    #loupe {
+      position: absolute; display: none; min-width: 46px; height: 54px;
+      border-radius: 10px; background: var(--key-bg); border: 1px solid var(--accent); color: var(--text);
+      font-size: 26px; font-weight: 600; align-items: center; justify-content: center;
+      box-shadow: 0 6px 18px rgba(0,0,0,0.45); pointer-events: none; z-index: 50;
+    }
+    #palette-overlay {
+      position: absolute; inset: 0; background: var(--kbd-bg); z-index: 60;
+      display: none; flex-direction: column; padding: 6px; gap: 6px;
+    }
+    .pal-cats { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
+    .pal-cat-btn {
+      flex: 1; border: 1px solid var(--border); background: var(--card); color: var(--text);
+      border-radius: 7px; padding: 5px 6px; font-size: 12.5px; cursor: pointer; white-space: nowrap;
+    }
+    .pal-cat-btn.active { border-color: var(--accent); background: var(--cand-hi); font-weight: 600; }
+    #pal-grid {
+      flex: 1; overflow-y: auto; display: grid; grid-template-columns: repeat(8, 1fr);
+      gap: 4px; align-content: start; touch-action: pan-y;
+    }
+    #pal-grid.wide-cols { grid-template-columns: repeat(2, 1fr); }
+    .pal-item {
+      border: 1px solid var(--border); background: var(--key-bg); color: var(--text);
+      border-radius: 7px; min-height: 36px; font-size: 20px; cursor: pointer;
+      display: flex; align-items: center; justify-content: center; padding: 2px 6px;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    #pal-grid.wide-cols .pal-item { font-size: 13px; justify-content: flex-start; }
+  </style>
+</head>
+<body data-theme="dark">
+  <div id="safe-probe"></div>
+  <header>
+    <span class="badge" id="engine-status">Loading CrispKey…</span>
+    <span class="metrics" id="perf-readout">0 µs · 0 WPM</span>
+  </header>
+
+  <div class="controls">
+    <button class="pill-toggle active" id="btn-suite">🎯 Prompt Suite: ON</button>
+    <button class="pill-toggle" id="btn-diag">📊 Diagnostics (0)</button>
+    <button class="pill-toggle active" id="btn-swipe">Glide Swipe: ON</button>
+    <button class="pill-toggle active" id="btn-autocorrect">Autocorrect: ON</button>
+    <button class="pill-toggle" id="btn-numrow">Num Row: OFF</button>
+    <button class="pill-toggle" id="btn-theme">Theme: Dark</button>
+    <button class="pill-toggle" id="btn-hand">One-Hand: Full</button>
+    <button class="pill-toggle active" id="btn-heatmap">Hit Dots: ON</button>
+    <button class="pill-toggle" id="btn-bench">⚡ 20-Swipe Demo</button>
+  </div>
+
+  <main>
+    <div id="bench-banner"></div>
+
+    <!-- Interactive Personal Prompt Gauntlet -->
+    <div id="prompt-card">
+      <div class="prompt-nav">
+        <span id="prompt-counter"><b>Prompt 1 / 16</b> · Your Real Antigravity Prompts</span>
+        <div class="prompt-nav-btns">
+          <button class="mini-btn" id="btn-prev-p">‹ Prev</button>
+          <button class="mini-btn" id="btn-next-p">Skip ›</button>
+        </div>
+      </div>
+      <div id="prompt-words"></div>
+      <div id="prompt-toast">Type naturally (2-thumb tap, swipe, or tap 😊:: for emoji). Green = match, Cyan = autocorrect save, Red = off.</div>
+    </div>
+
+    <!-- Live Diagnostics & Tuning Inspector -->
+    <div id="diag-panel">
+      <div class="diag-header">
+        <span>📊 Live Typing &amp; Autocorrect Diagnostics</span>
+        <div class="mini-actions">
+          <button class="mini-btn" id="btn-copy-report">📋 Copy Report for Chat</button>
+          <button class="mini-btn" id="btn-reset-diag">Reset</button>
+          <button class="mini-btn" id="btn-close-diag">✕</button>
+        </div>
+      </div>
+      <div class="diag-grid" id="diag-stats"></div>
+      <div class="diag-list" id="diag-details"></div>
+    </div>
+
+    <div class="composer-card">
+      <div class="composer-header">
+        <span id="composer-title">Type prompt above (or toggle Prompt Suite OFF for free typing)</span>
+        <div class="mini-actions">
+          <span id="char-count">0</span>
+          <button class="mini-btn" id="btn-undo" title="Undo">↶</button>
+          <button class="mini-btn" id="btn-redo" title="Redo">↷</button>
+          <button class="mini-btn" data-wrap='["\"","\""]'>&ldquo;…&rdquo;</button>
+          <button class="mini-btn" data-wrap='["`","`"]'>`…`</button>
+          <button class="mini-btn" id="btn-copy">Copy</button>
+          <button class="mini-btn" id="btn-clear">Clear</button>
+        </div>
+      </div>
+      <div id="editor"><span class="caret"></span></div>
+    </div>
+  </main>
+
+  <div class="keyboard-shell">
+    <!-- Exact 3-slot iOS Candidate Bar -->
+    <div class="candidate-bar" id="normal-cand-bar">
+      <button class="cand-btn" data-slot="0"></button>
+      <button class="cand-btn" data-slot="1"></button>
+      <button class="cand-btn" data-slot="2"></button>
+    </div>
+
+    <!-- High-Visibility Slack-Style Emoji Search HUD -->
+    <div id="emoji-hud">
+      <span class="ehud-query" id="ehud-query-pill">🔍 ::</span>
+      <div id="ehud-results" style="display:flex; gap:5px; align-items:center;"></div>
+      <button class="ehud-btn" id="ehud-open-grid">▦ Grid</button>
+      <button class="ehud-btn" id="ehud-cancel">✕</button>
+    </div>
+
+    <div id="kbd-canvas-wrap">
+      <div id="keys-layer"></div>
+      <div id="dots-layer"></div>
+      <canvas id="swipe-canvas"></canvas>
+      <div id="loupe"></div>
+      <div id="palette-overlay">
+        <div class="pal-cats">
+          <button class="pal-cat-btn active" data-pcat="all">✨ All</button>
+          <button class="pal-cat-btn" data-pcat="faces">😀</button>
+          <button class="pal-cat-btn" data-pcat="gestures">🔥</button>
+          <button class="pal-cat-btn" data-pcat="tech">🦀</button>
+          <button class="pal-cat-btn" data-pcat="symbols">→≠λ</button>
+          <button class="pal-cat-btn" data-pcat="kaomoji">¯\_(ツ)_/¯</button>
+          <button class="pal-cat-btn" data-pcat="clipboard">📋 Clip</button>
+          <button class="pal-cat-btn" id="pal-close" style="flex:0; color:var(--accent);">⌨️ Keys</button>
+        </div>
+        <div id="pal-grid"></div>
+      </div>
+    </div>
+
+    <!-- Native iOS 75pt Bottom Chin (Emoji bottom-left + Slack :: Search bottom-right) -->
+    <div class="ios-chin" id="ios-chin">
+      <button class="chin-icon-btn" id="btn-chin-emoji" title="Tap for :: emoji search (or open grid)">😊</button>
+      <button id="btn-emoji-trigger" title="Slack-style :: emoji search">:: search</button>
+    </div>
+  </div>
+
+  <script src="crispkey_local_engine.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

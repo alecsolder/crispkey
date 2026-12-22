@@ -1,0 +1,13 @@
+# Rust build artifacts
+rust-core/target/
+
+# Generated iOS build artifacts & Xcode project
+ios/lib/
+ios/build/
+ios/Payload/
+ios/CrispKey.xcodeproj/
+ios/*.ipa
+
+# macOS / editor junk
+.DS_Store
+*.swp
