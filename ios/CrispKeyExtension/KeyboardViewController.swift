@@ -985,12 +985,9 @@ final class MultiThumbCanvasView: UIView {
         for key in snap.keys {
             if key.kind == "globe" && !showGlobe { continue }
 
-            // Native iOS 27 Row 4 exact coordinates: 123 (0.0166..0.1244) | Emoji (0.1393..0.2471)
+            // Full-width bottom-left 123 / ABC button (symmetrical with Return on the right)
             if key.kind == "symbols" && snap.one_handed == 0 {
-                let symFrame = CGRect(x: 0.0166 * W, y: key.y * H, width: 0.1078 * W, height: key.h * H)
-                let emojiFrame = CGRect(x: 0.1393 * W, y: key.y * H, width: 0.1078 * W, height: key.h * H)
-                emojiKeyRect = emojiFrame
-
+                let symFrame = CGRect(x: 0.0166 * W, y: key.y * H, width: 0.2310 * W, height: key.h * H)
                 let symLayer = makeKeycapLayer(frame: symFrame, fill: specialFill)
                 let symTxt = makeCenteredTextLayer(
                     text: snap.symbols_mode ? "ABC" : "123",
@@ -1001,19 +998,6 @@ final class MultiThumbCanvasView: UIView {
                 symLayer.addSublayer(symTxt)
                 layer.addSublayer(symLayer)
                 keyLayers.append(symLayer)
-
-                let emojiLayer = makeKeycapLayer(frame: emojiFrame, fill: specialFill)
-                let emojiSym = (theme == .light) ? "face.smiling" : "face.smiling.inverse"
-                if let img = renderedSymbolImage(named: emojiSym, pointSize: 20, color: UIColor(cgColor: textColor)) {
-                    let iconLayer = CALayer()
-                    iconLayer.contents = img.cgImage
-                    iconLayer.contentsGravity = .center
-                    iconLayer.contentsScale = img.scale
-                    iconLayer.frame = CGRect(origin: .zero, size: emojiFrame.size)
-                    emojiLayer.addSublayer(iconLayer)
-                }
-                layer.addSublayer(emojiLayer)
-                keyLayers.append(emojiLayer)
                 continue
             }
 
