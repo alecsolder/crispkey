@@ -1,5 +1,6 @@
 pub mod calibration;
 pub mod context;
+pub mod corpus_words;
 pub mod decoder;
 pub mod dict_data;
 pub mod emoji_catalog;

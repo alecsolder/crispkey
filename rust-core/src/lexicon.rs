@@ -1,6 +1,7 @@
 //! Bitmask-POPCNT Succinct Arena Trie (`20 bytes/node`, 5.8x smaller than pointer tries)
 //! + 20,800+ Word Morphological Stem Expander + Trigram/Bigram Pre-Tap Next-Word Predictor.
 
+use crate::corpus_words::CORPUS_FREQ_WORDS;
 use crate::dict_data::{
     ADJ_E, ADJ_GRAD, ADJ_LY, ADJ_Y, BIGRAMS, CONTRACTIONS_AND_CASING, DEFAULT_SNIPPETS,
     EMOJI_SHORTCODES, EXTRA_NOUNS_20K, NESS_LESS_FUL_ROOTS, NOUNS_ES, NOUNS_PLAIN, NOUNS_Y,
@@ -55,9 +56,9 @@ pub struct Lexicon {
 impl Lexicon {
     pub fn new() -> Self {
         let mut lex = Self {
-            nodes: Vec::with_capacity(44_000),
-            edge_pool: Vec::with_capacity(96_000),
-            words: Vec::with_capacity(21_500),
+            nodes: Vec::with_capacity(68_000),
+            edge_pool: Vec::with_capacity(150_000),
+            words: Vec::with_capacity(34_000),
             swipe_buckets: vec![Vec::new(); 26 * 26],
             snippets: DEFAULT_SNIPPETS
                 .iter()
@@ -75,6 +76,11 @@ impl Lexicon {
             lex.insert_word(w, &disp_owned, base_lf, false);
         };
 
+        // Load real conversational frequency-ranked 25,000-word English corpus first!
+        for w in CORPUS_FREQ_WORDS.split_whitespace() {
+            add(w, 0.0);
+        }
+        // Then layer tech/slang/brand/morphological terms (keeping higher frequency if already present)
         for w in PLAIN_WORDS.split_whitespace() {
             add(w, 0.0);
         }
