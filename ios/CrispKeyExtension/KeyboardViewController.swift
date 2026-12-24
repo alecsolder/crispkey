@@ -69,13 +69,11 @@ final class KeyboardViewController: UIInputViewController {
     private let diagLabel = UILabel()
     private let diagToggleButton = UIButton(type: .system)
     private var diagnosticsEnabled = true
-    private var diagRawTouches = 0
     private var diagTotalTaps = 0
     private var diagGapTaps = 0
     private var diagRescuedCancels = 0
     private var diagDrops = 0
-    private var diagOutsideCanvas = 0
-    private let rawSpy = RawTouchSpyGestureRecognizer()
+    private var lastEngineActiveWord: String = ""
     private let toolsToggleButton = UIButton(type: .system)
     private let quickToolsBar = UIStackView()
     private let paletteToggleButton = UIButton(type: .system)
@@ -168,6 +166,7 @@ final class KeyboardViewController: UIInputViewController {
         if ProcessInfo.processInfo.systemUptime - lastSelfMutationUptime < 0.25 {
             return
         }
+        lastEngineActiveWord = ""
         engine.syncContext(textDocumentProxy.documentContextBeforeInput)
         reloadLayoutFromRust()
         updateCandidateBar(candidates: [], autoIndex: -1)
@@ -217,33 +216,6 @@ final class KeyboardViewController: UIInputViewController {
         hc.priority = UILayoutPriority(999)
         hc.isActive = true
         self.heightConstraint = hc
-
-        rawSpy.onRawTouchBegan = { [weak self] ptInView in
-            guard let self = self else { return }
-            self.diagRawTouches += 1
-            let inCanvas = self.keyCanvas.frame.contains(ptInView)
-            let inCand = self.candidateBar.frame.contains(ptInView)
-            if !inCanvas && !inCand {
-                self.diagOutsideCanvas += 1
-                if self.diagnosticsEnabled {
-                    self.spawnRootDiagDot(at: ptInView, color: .systemRed)
-                    self.diagLabel.text = "OUTSIDE (\(Int(ptInView.x)),\(Int(ptInView.y))) | RAW:\(self.diagRawTouches) T:\(self.diagTotalTaps) OUT:\(self.diagOutsideCanvas)"
-                }
-            } else if self.diagnosticsEnabled {
-                self.diagLabel.text = "DOWN (\(Int(ptInView.x)),\(Int(ptInView.y))) | RAW:\(self.diagRawTouches) B:\(self.keyCanvas.totalTouchesBegan) T:\(self.diagTotalTaps)"
-            }
-        }
-        rawSpy.onRawTouchEnded = { [weak self] ptInView, wasCancelled in
-            guard let self = self, self.diagnosticsEnabled else { return }
-            let missed = max(0, self.diagRawTouches - self.diagTotalTaps)
-            if wasCancelled {
-                self.spawnRootDiagDot(at: ptInView, color: .systemPurple)
-            }
-            if missed > 0 && self.keyCanvas.frame.contains(ptInView) && self.keyCanvas.totalTouchesBegan < self.diagRawTouches {
-                self.spawnRootDiagDot(at: ptInView, color: .systemRed)
-            }
-        }
-        view.addGestureRecognizer(rawSpy)
 
         candidateBar.axis = .horizontal
         candidateBar.distribution = .fill
@@ -687,6 +659,7 @@ final class KeyboardViewController: UIInputViewController {
         if payload.layout_changed {
             reloadLayoutFromRust()
         }
+        lastEngineActiveWord = payload.active_word
         updateCandidateBar(candidates: payload.candidates, autoIndex: payload.auto_index)
     }
 
@@ -749,6 +722,16 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
                 tapHaptic.prepare()
             }
         }
+        // Guard against engine/text-field desync: if the text before cursor no longer ends with
+        // what the engine thinks the active word is, resync cleanly before processing this tap!
+        if !lastEngineActiveWord.isEmpty {
+            let before = textDocumentProxy.documentContextBeforeInput ?? ""
+            if !before.lowercased().hasSuffix(lastEngineActiveWord.lowercased()) {
+                lastEngineActiveWord = ""
+                engine.syncContext(before)
+            }
+        }
+
         let payload = engine.onTap(
             xDown: xNorm,
             yDown: yNorm,
@@ -768,7 +751,10 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
         if diagnosticsEnabled {
             let zone = wasRescuedCancel ? "EDGE" : (wasInKeyBox ? "KEY" : "GAP")
             let msStr = String(format: "%.1fms", dtMs)
-            diagLabel.text = "\(nearestLabel)·\(zone)·\(msStr) | RAW:\(diagRawTouches) B:\(keyCanvas.totalTouchesBegan) T:\(diagTotalTaps) G:\(diagGapTaps) D:\(diagDrops)"
+            let act = payload?.active_word ?? ""
+            let top = payload?.candidates.first ?? "-"
+            let wordInfo = act.isEmpty ? "" : " '\(act)'→\(top)"
+            diagLabel.text = "\(nearestLabel)·\(zone)·\(msStr)\(wordInfo) | T:\(diagTotalTaps) G:\(diagGapTaps)"
         }
     }
 
