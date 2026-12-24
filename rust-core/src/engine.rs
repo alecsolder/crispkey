@@ -87,7 +87,7 @@ impl CrispEngine {
             personal_lm: PersonalLM::new(),
             calibrator: ThumbCalibrator::new(),
             palette: PaletteManager::new(),
-            shift: ShiftState::ShiftOnce,
+            shift: ShiftState::Lower,
             autocorrect_enabled: true,
             swipe_enabled: true,
             active_raw: String::with_capacity(32),
@@ -459,12 +459,7 @@ impl CrispEngine {
             || (!self.context_tail.is_empty()
                 && !self.context_tail.ends_with(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '@' | '#' | '/')));
 
-        let init_shift = if needs_leading_space {
-            let trimmed = self.context_tail.trim_end_matches(' ');
-            trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?')
-        } else {
-            self.shift != ShiftState::Lower
-        };
+        let init_shift = self.shift != ShiftState::Lower;
         let all_caps = self.shift == ShiftState::CapsLock;
 
         let swipe_cands = SwipeDecoder::decode(
@@ -591,8 +586,6 @@ impl CrispEngine {
                         self.context_tail.push_str(". ");
                         res.delete_back = 1;
                         res.insert.push_str(". ");
-                        self.shift = ShiftState::ShiftOnce;
-                        res.layout_changed = true;
                         self.last_space_ms = 0;
                         self.last_autocorrect_undo = None;
                         self.populate_next_word_candidates();
@@ -614,8 +607,6 @@ impl CrispEngine {
             KeyKind::Return => {
                 self.just_swiped = None;
                 self.commit_active_with_delimiter('\n', true, &mut res);
-                self.shift = ShiftState::ShiftOnce;
-                res.layout_changed = true;
                 self.populate_next_word_candidates();
             }
             KeyKind::Backspace => {
@@ -1259,27 +1250,8 @@ impl CrispEngine {
         if self.shift == ShiftState::CapsLock || !self.active_raw.is_empty() {
             return;
         }
-        // Never engage sentence-start Shift in the middle of `@handle.bsky.social` or `https://site.com`!
-        if !self.context_tail.ends_with(' ')
-            && ContextGuard::classify(&self.context_tail, "") == TypingContextMode::StructuredLiteral
-        {
-            self.shift = ShiftState::Lower;
-            return;
-        }
-
-        let trimmed = self.context_tail.trim_end_matches(' ');
-        let should_shift = if self.context_tail.is_empty() || self.context_tail.ends_with('\n') {
-            true
-        } else if self.context_tail.ends_with(' ') {
-            trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?')
-        } else {
-            false
-        };
-        self.shift = if should_shift {
-            ShiftState::ShiftOnce
-        } else {
-            ShiftState::Lower
-        };
+        // Auto-capitalization disabled per user preference; manual Shift/CapsLock still work normally.
+        self.shift = ShiftState::Lower;
     }
 
     fn extract_last_completed_word(tail: &str) -> Option<String> {
