@@ -1,0 +1,4 @@
+Target dependency graph (2 targets)
+Target 'CrispKey' in project 'CrispKey'
+➜ Explicit dependency on target 'CrispKeyExtension' in project 'CrispKey'
+Target 'CrispKeyExtension' in project 'CrispKey' (no dependencies)

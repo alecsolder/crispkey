@@ -2,17 +2,30 @@ import UIKit
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
-    var window: UIWindow?
-
     func application(
         _ application: UIApplication,
-        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
-    ) -> Bool {
-        let win = UIWindow(frame: UIScreen.main.bounds)
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: "Default Configuration", sessionRole: connectingSceneSession.role)
+        config.delegateClass = SceneDelegate.self
+        return config
+    }
+}
+
+final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+
+    func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+        let win = UIWindow(windowScene: windowScene)
         win.rootViewController = UINavigationController(rootViewController: HostViewController())
         win.makeKeyAndVisible()
         self.window = win
-        return true
     }
 }
 
@@ -25,7 +38,7 @@ final class HostViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "CrispKey v2 (Rust + 120Hz)"
+        title = "CrispKey v3 (Rust + 120Hz)"
         view.backgroundColor = .systemGroupedBackground
 
         let scroll = UIScrollView()
@@ -43,9 +56,9 @@ final class HostViewController: UIViewController {
         banner.font = .systemFont(ofSize: 13, weight: .regular)
         banner.textColor = .secondaryLabel
         banner.text = """
-        • Enable in Settings → General → Keyboard → Keyboards → Add New Keyboard… → CrispKey.
-        • 100% Offline Privacy (RequestsOpenAccess = OFF, 0 telemetry).
-        • 10,300+ word Rust Arena Trie (<2 MB RAM), 2D Gaussian Tap Beam Search + Zero-Conflict DTW Swipe, Bluesky @handle guard, `:fire:` emoji shortcodes, 1-tap undo.
+        • Enable in Settings → General → Keyboard → Keyboards → Add New Keyboard… → CrispKey (turn on Allow Full Access for keystroke haptics).
+        • 100% Offline Privacy (0 network requests, 0 telemetry).
+        • 20,950-word Rust POPCNT Trie (<4 MB RAM), 2D Gaussian Tap Beam Search + Zero-Conflict DTW Swipe, ::emoji search, 1-tap undo.
         """
         stack.addArrangedSubview(banner)
 
@@ -118,6 +131,11 @@ final class HostViewController: UIViewController {
             stack.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor, constant: -16),
             stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -24),
         ])
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        playgroundField.becomeFirstResponder()
     }
 
     private func makeLabeledControl(_ title: String, control: UIView) -> UIView {

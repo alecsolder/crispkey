@@ -1,6 +1,6 @@
 name: CrispKey
 options:
-  bundleIdPrefix: dev.crispkey
+  bundleIdPrefix: dev.alecsolder
   deploymentTarget:
     iOS: "16.0"
   xcodeVersion: "15.0"
@@ -9,6 +9,8 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: 9VC5PWW8JN
 
 targets:
   CrispKey:
@@ -16,12 +18,10 @@ targets:
     platform: iOS
     sources:
       - path: CrispKeyHostApp
-    info:
-      path: CrispKeyHostApp/Info.plist
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.crispkey.app
-        CODE_SIGN_ENTITLEMENTS: CrispKey.entitlements
+        PRODUCT_BUNDLE_IDENTIFIER: dev.alecsolder.crispkey
+        INFOPLIST_FILE: CrispKeyHostApp/Info.plist
     dependencies:
       - target: CrispKeyExtension
 
@@ -30,12 +30,10 @@ targets:
     platform: iOS
     sources:
       - path: CrispKeyExtension
-    info:
-      path: CrispKeyExtension/Info.plist
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.crispkey.app.keyboard
-        CODE_SIGN_ENTITLEMENTS: CrispKey.entitlements
+        PRODUCT_BUNDLE_IDENTIFIER: dev.alecsolder.crispkey.keyboard
+        INFOPLIST_FILE: CrispKeyExtension/Info.plist
         SWIFT_OBJC_BRIDGING_HEADER: "$(SRCROOT)/../rust-core/include/crispkey.h"
         LIBRARY_SEARCH_PATHS:
           - "$(inherited)"
