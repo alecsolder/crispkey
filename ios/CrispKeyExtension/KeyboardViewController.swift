@@ -19,6 +19,44 @@ final class ClickableInputView: UIInputView, UIInputViewAudioFeedback {
     var enableInputClicksWhenVisible: Bool { true }
 }
 
+/// Passive full-surface touch spy that observes EVERY raw UITouch anywhere on the keyboard
+/// without delaying or cancelling any touch delivery.
+final class RawTouchSpyGestureRecognizer: UIGestureRecognizer {
+    var onRawTouchBegan: ((CGPoint) -> Void)?
+    var onRawTouchEnded: ((CGPoint, Bool) -> Void)?
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let v = view else { return }
+        for t in touches {
+            onRawTouchBegan?(t.location(in: v))
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let v = view else { return }
+        for t in touches {
+            onRawTouchEnded?(t.location(in: v), false)
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let v = view else { return }
+        for t in touches {
+            onRawTouchEnded?(t.location(in: v), true)
+        }
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+}
+
 final class KeyboardViewController: UIInputViewController {
     private static let appGroupID = "group.dev.crispkey.shared"
 
@@ -31,10 +69,13 @@ final class KeyboardViewController: UIInputViewController {
     private let diagLabel = UILabel()
     private let diagToggleButton = UIButton(type: .system)
     private var diagnosticsEnabled = true
+    private var diagRawTouches = 0
     private var diagTotalTaps = 0
     private var diagGapTaps = 0
     private var diagRescuedCancels = 0
     private var diagDrops = 0
+    private var diagOutsideCanvas = 0
+    private let rawSpy = RawTouchSpyGestureRecognizer()
     private let toolsToggleButton = UIButton(type: .system)
     private let quickToolsBar = UIStackView()
     private let paletteToggleButton = UIButton(type: .system)
@@ -170,11 +211,39 @@ final class KeyboardViewController: UIInputViewController {
 
     private func setupHierarchy(showNumberRow: Bool) {
         view.clipsToBounds = false
+        view.isMultipleTouchEnabled = true
         let totalHeight: CGFloat = showNumberRow ? 306 : 262
         let hc = view.heightAnchor.constraint(equalToConstant: totalHeight)
         hc.priority = UILayoutPriority(999)
         hc.isActive = true
         self.heightConstraint = hc
+
+        rawSpy.onRawTouchBegan = { [weak self] ptInView in
+            guard let self = self else { return }
+            self.diagRawTouches += 1
+            let inCanvas = self.keyCanvas.frame.contains(ptInView)
+            let inCand = self.candidateBar.frame.contains(ptInView)
+            if !inCanvas && !inCand {
+                self.diagOutsideCanvas += 1
+                if self.diagnosticsEnabled {
+                    self.spawnRootDiagDot(at: ptInView, color: .systemRed)
+                    self.diagLabel.text = "OUTSIDE (\(Int(ptInView.x)),\(Int(ptInView.y))) | RAW:\(self.diagRawTouches) T:\(self.diagTotalTaps) OUT:\(self.diagOutsideCanvas)"
+                }
+            } else if self.diagnosticsEnabled {
+                self.diagLabel.text = "DOWN (\(Int(ptInView.x)),\(Int(ptInView.y))) | RAW:\(self.diagRawTouches) B:\(self.keyCanvas.totalTouchesBegan) T:\(self.diagTotalTaps)"
+            }
+        }
+        rawSpy.onRawTouchEnded = { [weak self] ptInView, wasCancelled in
+            guard let self = self, self.diagnosticsEnabled else { return }
+            let missed = max(0, self.diagRawTouches - self.diagTotalTaps)
+            if wasCancelled {
+                self.spawnRootDiagDot(at: ptInView, color: .systemPurple)
+            }
+            if missed > 0 && self.keyCanvas.frame.contains(ptInView) && self.keyCanvas.totalTouchesBegan < self.diagRawTouches {
+                self.spawnRootDiagDot(at: ptInView, color: .systemRed)
+            }
+        }
+        view.addGestureRecognizer(rawSpy)
 
         candidateBar.axis = .horizontal
         candidateBar.distribution = .fill
@@ -242,21 +311,23 @@ final class KeyboardViewController: UIInputViewController {
             candidateBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4),
             candidateBar.heightAnchor.constraint(equalToConstant: 36),
 
-            diagLabel.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: -2),
+            diagLabel.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: -4),
             diagLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
             diagLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
             diagLabel.heightAnchor.constraint(equalToConstant: 13),
 
-            keyCanvas.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: 8),
+            // Strictly inside view.bounds with ZERO gap above Row 1 and ZERO overflow past view.bottom
+            keyCanvas.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: 0),
             keyCanvas.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             keyCanvas.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            keyCanvas.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: 6),
+            keyCanvas.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: 0),
 
-            paletteDrawer.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: 2),
+            paletteDrawer.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: 0),
             paletteDrawer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             paletteDrawer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            paletteDrawer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -2),
+            paletteDrawer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: 0),
         ])
+        view.bringSubviewToFront(diagLabel)
     }
 
     private func setupQuickToolsBar() {
@@ -567,6 +638,26 @@ final class KeyboardViewController: UIInputViewController {
         updateThemeAppearance()
     }
 
+    private func spawnRootDiagDot(at pt: CGPoint, color: UIColor) {
+        let dot = CALayer()
+        let r: CGFloat = 7
+        dot.frame = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
+        dot.cornerRadius = r
+        dot.zPosition = 200
+        dot.backgroundColor = color.withAlphaComponent(0.9).cgColor
+        view.layer.addSublayer(dot)
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1.0
+        fade.toValue = 0.0
+        fade.duration = 1.4
+        fade.fillMode = .forwards
+        fade.isRemovedOnCompletion = false
+        dot.add(fade, forKey: "fade")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.45) {
+            dot.removeFromSuperlayer()
+        }
+    }
+
     private func reloadLayoutFromRust() {
         guard let snap = engine.exportLayout() else { return }
         self.currentLayout = snap
@@ -676,7 +767,7 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
         if diagnosticsEnabled {
             let zone = wasRescuedCancel ? "EDGE" : (wasInKeyBox ? "KEY" : "GAP")
             let msStr = String(format: "%.1fms", dtMs)
-            diagLabel.text = "\(nearestLabel) · \(zone) · \(msStr) | B:\(keyCanvas.totalTouchesBegan) T:\(diagTotalTaps) G:\(diagGapTaps) D:\(diagDrops)"
+            diagLabel.text = "\(nearestLabel)·\(zone)·\(msStr) | RAW:\(diagRawTouches) B:\(keyCanvas.totalTouchesBegan) T:\(diagTotalTaps) G:\(diagGapTaps) D:\(diagDrops)"
         }
     }
 
@@ -1282,13 +1373,12 @@ final class MultiThumbCanvasView: UIView {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         popupLayer.isHidden = true
         fadeOutSwipeRibbon()
-        let nowMs = UInt64(ProcessInfo.processInfo.systemUptime * 1000.0)
         for touch in touches {
             let id = ObjectIdentifier(touch)
             guard let state = activeTouches.removeValue(forKey: id) else { continue }
             state.longPressTimer?.invalidate()
-            // Rescue fast edge taps (e.g. Q, A, P, L) that iOS's system edge recognizer cancels
-            if !state.isSwiping && !state.didTriggerLongPress && !state.isTrackpadPanning && !state.didRepeatBackspace && nowMs - state.downTimeMs < 240 {
+            // Rescue ANY non-swiping, non-longpress touch that iOS cancels (no 240ms cap!)
+            if !state.isSwiping && !state.didTriggerLongPress && !state.isTrackpadPanning && !state.didRepeatBackspace {
                 commitTouchTap(state, endPoint: state.lastPoint, isLongPress: false, wasRescuedCancel: true)
             }
         }
