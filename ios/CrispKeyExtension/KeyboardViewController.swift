@@ -597,21 +597,22 @@ final class KeyboardViewController: UIInputViewController {
         let theme = resolvedTheme()
         let bg: UIColor
         let textCol: UIColor
+        let glassCatch = UIColor(white: 0.0, alpha: 0.01)
         switch theme {
         case .oled:
             bg = .black
             textCol = .white
         case .dark:
-            bg = (activeTheme == .auto) ? .clear : UIColor(red: 0.11, green: 0.11, blue: 0.13, alpha: 1.0)
+            bg = (activeTheme == .auto) ? glassCatch : UIColor(red: 0.11, green: 0.11, blue: 0.13, alpha: 1.0)
             textCol = .white
         case .light:
-            bg = (activeTheme == .auto) ? .clear : UIColor(red: 0.82, green: 0.84, blue: 0.87, alpha: 1.0)
+            bg = (activeTheme == .auto) ? glassCatch : UIColor(red: 0.82, green: 0.84, blue: 0.87, alpha: 1.0)
             textCol = .black
         case .cyber:
             bg = UIColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 1.0)
             textCol = UIColor(red: 0.98, green: 0.75, blue: 0.18, alpha: 1.0)
         case .auto:
-            bg = .clear
+            bg = glassCatch
             textCol = .label
         }
         view.backgroundColor = bg
@@ -898,7 +899,8 @@ final class MultiThumbCanvasView: UIView {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
         isExclusiveTouch = false
-        backgroundColor = .clear
+        // Non-zero alpha ensures BackBoard XPC hit-testing delivers touches in transparent gaps between keycaps
+        backgroundColor = UIColor(white: 0.0, alpha: 0.01)
 
         swipeRibbonLayer.fillColor = nil
         swipeRibbonLayer.lineWidth = 5.5
