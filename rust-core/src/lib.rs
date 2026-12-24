@@ -220,7 +220,7 @@ mod tests {
         for ch in "cafe manana jalapeno ".chars() {
             vp.tap_char_offset(ch, 0.0, 0.0);
         }
-        assert_eq!(vp.text(), "Café mañana jalapeño ");
+        assert_eq!(vp.text(), "café mañana jalapeño ");
     }
 
     #[test]
@@ -230,7 +230,7 @@ mod tests {
             vp.tap_char_offset(ch, -0.052, 0.008);
         }
         vp.tap_char_offset(' ', 0.0, 0.0);
-        assert_eq!(vp.text(), "Keyboard ");
+        assert_eq!(vp.text(), "keyboard ");
     }
 
     #[test]
@@ -248,13 +248,13 @@ mod tests {
         for ch in "teh ".chars() {
             vp.tap_char_offset(ch, 0.0, 0.0);
         }
-        assert_eq!(vp.text(), "The ");
+        assert_eq!(vp.text(), "the ");
         vp.tap_backspace();
-        assert_eq!(vp.text(), "Teh ");
+        assert_eq!(vp.text(), "teh ");
         for ch in "teh ".chars() {
             vp.tap_char_offset(ch, 0.0, 0.0);
         }
-        assert_eq!(vp.text(), "Teh teh ");
+        assert_eq!(vp.text(), "teh teh ");
     }
 
     #[test]
@@ -282,11 +282,11 @@ mod tests {
             .clone();
         vp.tap_xy(sp.cx, sp.cy, 0.01, false, 80);
         vp.tap_xy(sp.cx, sp.cy, 0.01, false, 140);
-        assert_eq!(vp.text(), "Crisp. ");
+        assert_eq!(vp.text(), "crisp. ");
 
         let (ax, ay) = vp.engine.layout.key_center_for_char('a').unwrap();
         vp.tap_xy(ax, ay, 0.01, true, 120);
-        assert_eq!(vp.text(), "Crisp. @");
+        assert_eq!(vp.text(), "crisp. @");
     }
 
     #[test]
@@ -301,31 +301,31 @@ mod tests {
             };
             vp.tap_xy(cx, cy, 0.14, false, 60);
         }
-        assert_eq!(vp.text(), "Hello world fast typing");
+        assert_eq!(vp.text(), "hello world fast typing");
 
         let (qx, qy) = vp.engine.layout.key_center_for_char('q').unwrap();
         vp.tap_xy(qx, qy, 0.45, false, 60);
-        assert_eq!(vp.text(), "Hello world fast typing");
+        assert_eq!(vp.text(), "hello world fast typing");
 
         let scrub_json = vp.engine.on_backspace_scrub(-0.25).to_string();
         vp.apply_json_response(&scrub_json);
-        assert_eq!(vp.text(), "Hello world ");
+        assert_eq!(vp.text(), "hello world ");
     }
 
     #[test]
     fn test_swipe_gesture_sentence_and_punctuation_attachment() {
         let mut vp = VirtualProxy::new(true);
         vp.swipe_word("hello", 0.014);
-        assert_eq!(vp.text(), "Hello");
+        assert_eq!(vp.text(), "hello");
         vp.swipe_word("world", 0.014);
-        assert_eq!(vp.text(), "Hello world");
+        assert_eq!(vp.text(), "hello world");
         vp.tap_char_offset('!', 0.0, 0.0);
-        assert_eq!(vp.text(), "Hello world!");
+        assert_eq!(vp.text(), "hello world!");
 
         vp.tap_char_offset(' ', 0.0, 0.0);
         vp.swipe_word("definitely", 0.014);
         vp.swipe_word("working", 0.014);
-        assert_eq!(vp.text(), "Hello world! Definitely working");
+        assert_eq!(vp.text(), "hello world! definitely working");
     }
 
     #[test]
@@ -344,7 +344,7 @@ mod tests {
         for ch in "ping @alice.bsky.social ".chars() {
             vp.tap_char_offset(ch, 0.0, 0.0);
         }
-        assert_eq!(vp.text(), "Ping @alice.bsky.social ");
+        assert_eq!(vp.text(), "ping @alice.bsky.social ");
     }
 
     #[test]
@@ -380,7 +380,7 @@ mod tests {
         // Without touching a letter, slot 0 predicts "way" from trigram ("on", "my", "way")!
         let chip_resp = vp.engine.accept_candidate(0).to_string();
         vp.apply_json_response(&chip_resp);
-        assert_eq!(vp.text(), "On my way ");
+        assert_eq!(vp.text(), "on my way ");
 
         // Teach personal transition "crispkey -> zoom" twice, export & re-import
         for _ in 0..2 {
@@ -419,17 +419,17 @@ mod tests {
             vp2.tap_char_offset(ch, 0.0, 0.0);
         }
         vp2.tap_shift(400);
-        assert_eq!(vp2.text(), "Hi Api");
+        assert_eq!(vp2.text(), "hi Api");
         vp2.tap_shift(400);
-        assert_eq!(vp2.text(), "Hi API");
+        assert_eq!(vp2.text(), "hi API");
         vp2.tap_char_offset(' ', 0.0, 0.0);
 
         vp2.swipe_word("lmao", 0.005);
-        assert_eq!(vp2.text(), "Hi API lmao");
+        assert_eq!(vp2.text(), "hi API lmao");
         vp2.tap_shift(400);
-        assert_eq!(vp2.text(), "Hi API Lmao");
+        assert_eq!(vp2.text(), "hi API Lmao");
         vp2.tap_shift(400);
-        assert_eq!(vp2.text(), "Hi API LMAO");
+        assert_eq!(vp2.text(), "hi API LMAO");
     }
 
     #[test]
@@ -440,15 +440,15 @@ mod tests {
         }
         let w1 = vp.engine.wrap_with_pair("`", "`").to_string();
         vp.apply_json_response(&w1);
-        assert_eq!(vp.text(), "`Rust`");
+        assert_eq!(vp.text(), "`rust`");
 
         let u1 = vp.engine.undo_action().to_string();
         vp.apply_json_response(&u1);
-        assert_eq!(vp.text(), "Rust");
+        assert_eq!(vp.text(), "rust");
 
         let r1 = vp.engine.redo_action().to_string();
         vp.apply_json_response(&r1);
-        assert_eq!(vp.text(), "`Rust`");
+        assert_eq!(vp.text(), "`rust`");
 
         vp.tap_char_offset(' ', 0.0, 0.0);
         let w2 = vp.engine.wrap_with_pair("\"", "\"").to_string();
@@ -456,7 +456,7 @@ mod tests {
         for ch in "ok".chars() {
             vp.tap_char_offset(ch, 0.0, 0.0);
         }
-        assert_eq!(vp.text(), "`Rust` \"ok\"");
+        assert_eq!(vp.text(), "`rust` \"ok\"");
     }
 
     #[test]

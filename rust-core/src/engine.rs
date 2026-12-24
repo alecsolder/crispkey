@@ -441,8 +441,10 @@ impl CrispEngine {
     fn reattach_trailing_word_from_tail(&mut self) {
         let tail = self.context_tail.as_str();
         let start = tail
-            .rfind(|c: char| !(c.is_ascii_alphabetic() || c == '\''))
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !(c.is_ascii_alphabetic() || c == '\''))
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
         let reattached = &tail[start..];
         if !reattached.is_empty() && reattached.len() <= 28 && reattached.chars().any(|c| c.is_ascii_alphabetic()) {
