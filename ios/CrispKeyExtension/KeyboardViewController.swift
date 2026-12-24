@@ -85,9 +85,9 @@ final class KeyboardViewController: UIInputViewController {
     private let keyCanvas = MultiThumbCanvasView()
     private var heightConstraint: NSLayoutConstraint?
 
-    private let tapHaptic = UIImpactFeedbackGenerator(style: .light)
-    private let rigidHaptic = UIImpactFeedbackGenerator(style: .rigid)
-    private let selectionHaptic = UISelectionFeedbackGenerator()
+    private var tapHaptic = UIImpactFeedbackGenerator(style: .light)
+    private var rigidHaptic = UIImpactFeedbackGenerator(style: .rigid)
+    private var selectionHaptic = UISelectionFeedbackGenerator()
     private var hapticsEnabled = true
     private var clickSoundEnabled = true
     private var showNumberRowPref = true
@@ -115,11 +115,29 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        refreshHapticGenerators()
         syncUserPreferences()
         updateAdaptiveHeight()
         engine.syncContext(textDocumentProxy.documentContextBeforeInput)
         updateThemeAppearance()
         reloadLayoutFromRust()
+    }
+
+    private func refreshHapticGenerators() {
+        // Recreate view-bound generators every time the keyboard appears so iOS hapticd
+        // never gets stuck on a stale XPC session after hide/show or app switches.
+        if #available(iOS 17.5, *) {
+            tapHaptic = UIImpactFeedbackGenerator(style: .light, view: view)
+            rigidHaptic = UIImpactFeedbackGenerator(style: .rigid, view: view)
+            selectionHaptic = UISelectionFeedbackGenerator(view: view)
+        } else {
+            tapHaptic = UIImpactFeedbackGenerator(style: .light)
+            rigidHaptic = UIImpactFeedbackGenerator(style: .rigid)
+            selectionHaptic = UISelectionFeedbackGenerator()
+        }
+        tapHaptic.prepare()
+        rigidHaptic.prepare()
+        selectionHaptic.prepare()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
