@@ -175,13 +175,47 @@ impl Decoder {
             let entry = &lexicon.words[wid as usize];
             let boost = lexicon.bigram_boost(prev_word_lower, &entry.canonical)
                 + personal_lm.personal_boost(prev_word_lower, &entry.canonical);
-            // User-learned words get an unbeatable bonus so we never "correct" them away
-            let user_bonus = if entry.is_user_word { 12.0 } else { 0.85 };
+            // User-learned words get an unbeatable bonus so we never "correct" them away.
+            // Common words (top ~1,000, log_freq > -2.35) stay locked; rare words like `foe` / `cokes` / `unto`
+            // can still yield to a much higher-frequency adjacent neighbor (`for`, `comes`, `into`).
+            let is_common = entry.log_freq > -2.35;
+            let user_bonus = if entry.is_user_word {
+                12.0
+            } else if is_common {
+                0.85
+            } else {
+                0.15
+            };
             let total = literal_spatial + entry.log_freq * 0.65 + boost + user_bonus;
             let formatted = Self::apply_casing(&entry.display, initial_shifted, all_caps);
             scored.push((formatted, total, entry.display != raw_typed));
-            if avg_literal_spatial > -0.80 || entry.is_user_word {
+            if (is_common && avg_literal_spatial > -0.80) || entry.is_user_word {
                 raw_is_known_clean = true;
+            }
+        }
+
+        // 1b. Ambiguous apostrophe contractions (`were` -> `we're`, `its` -> `it's`, `well` -> `we'll`, etc.):
+        // Always surface the contraction in the suggestion bar so 1 tap picks it!
+        const AMBIG_CONTRACTIONS: &[(&str, &str)] = &[
+            ("were", "we're"),
+            ("its", "it's"),
+            ("well", "we'll"),
+            ("hes", "he's"),
+            ("shes", "she's"),
+            ("hell", "he'll"),
+            ("shell", "she'll"),
+            ("id", "I'd"),
+            ("ill", "I'll"),
+            ("cant", "can't"),
+            ("wont", "won't"),
+        ];
+        for &(plain, contr) in AMBIG_CONTRACTIONS {
+            if raw_lower == plain {
+                let formatted = Self::apply_casing(contr, initial_shifted, all_caps);
+                // Place right behind exact word as top-2 suggestion (or auto-commit for `cant`/`wont`)
+                let auto_ok = matches!(plain, "cant" | "wont" | "hes" | "shes");
+                let sc = literal_spatial + if auto_ok { 2.5 } else { 0.4 };
+                Self::upsert_candidate(&mut scored, formatted, sc, auto_ok);
             }
         }
 
@@ -430,7 +464,7 @@ impl Decoder {
         let oov_baseline = if raw_is_known_clean {
             literal_spatial
         } else {
-            literal_spatial - 3.8
+            literal_spatial - 6.8
         };
 
         for (txt, sc, auto_ok) in scored {

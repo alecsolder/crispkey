@@ -61,8 +61,8 @@ impl KeyboardLayout {
             symbols_mode,
             one_handed: OneHandedMode::Full,
             keys: Vec::with_capacity(44),
-            sigma_x: 0.044,
-            sigma_y: 0.068,
+            sigma_x: 0.056,
+            sigma_y: 0.072,
         };
         layout.rebuild();
         layout
@@ -175,7 +175,7 @@ impl KeyboardLayout {
             OneHandedMode::Left => (0.0_f32, 0.82_f32),
             OneHandedMode::Right => (0.18_f32, 0.82_f32),
         };
-        self.sigma_x = 0.044 * x_scale;
+        self.sigma_x = 0.056 * x_scale;
         if x_scale < 0.999 {
             for k in &mut self.keys {
                 k.x = x_offset + k.x * x_scale;

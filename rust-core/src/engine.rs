@@ -652,7 +652,35 @@ impl CrispEngine {
                 } else if !self.context_tail.is_empty() {
                     self.context_tail.pop();
                     res.delete_back = 1;
-                    self.prev_word_lower = Self::extract_last_completed_word(&self.context_tail);
+                    // If backspacing landed us back inside a word (e.g. `shouldnr ` -> `shouldn`),
+                    // re-attach that trailing word into `active_raw` so autocorrect & suggestions work on it!
+                    if self.context_tail.ends_with(|c: char| c.is_ascii_alphabetic()) {
+                        let tail = self.context_tail.as_str();
+                        let start = tail
+                            .rfind(|c: char| !c.is_ascii_alphabetic())
+                            .map(|i| i + 1)
+                            .unwrap_or(0);
+                        let reattached = &tail[start..];
+                        if !reattached.is_empty() && reattached.len() <= 28 {
+                            self.active_raw.clear();
+                            self.active_taps.clear();
+                            self.active_raw.push_str(reattached);
+                            self.active_initial_shift = reattached.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+                            self.active_all_caps = reattached.len() > 1 && reattached.chars().all(|c| c.is_ascii_uppercase());
+                            for ch in reattached.chars() {
+                                let lo = ch.to_ascii_lowercase();
+                                let (cx, cy) = self.layout.keys.iter()
+                                    .find(|k| matches!(k.kind, KeyKind::Char(c) if c.to_ascii_lowercase() == lo))
+                                    .map(|k| (k.cx, k.cy))
+                                    .unwrap_or((0.5, 0.5));
+                                self.active_taps.push((cx, cy));
+                            }
+                            self.prev_word_lower = Self::extract_last_completed_word(&tail[..start]);
+                            self.recompute_candidates();
+                        }
+                    } else {
+                        self.prev_word_lower = Self::extract_last_completed_word(&self.context_tail);
+                    }
                 } else {
                     res.delete_back = 1;
                 }
