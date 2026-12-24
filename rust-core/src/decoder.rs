@@ -286,6 +286,32 @@ impl Decoder {
                 }
             }
 
+            // Single missing character (`ether` -> `either`, `shoudnt` -> `shouldn't`, `uite` -> `quite`)
+            if !raw_is_known_clean && (3..=18).contains(&bytes.len()) {
+                let mut longer = Vec::with_capacity(bytes.len() + 1);
+                for pos in 0..=bytes.len() {
+                    longer.clear();
+                    longer.extend_from_slice(&bytes[..pos]);
+                    longer.push(b'a');
+                    longer.extend_from_slice(&bytes[pos..]);
+                    for cand_b in b'a'..=b'z' {
+                        longer[pos] = cand_b;
+                        if let Ok(s_str) = core::str::from_utf8(&longer) {
+                            if let Some(wid) = lexicon.exact_word_id(s_str) {
+                                let entry = &lexicon.words[wid as usize];
+                                let boost = lexicon.bigram_boost(prev_word_lower, &entry.canonical)
+                                    + personal_lm.personal_boost(prev_word_lower, &entry.canonical);
+                                // Slightly favor interior missing letters over prepending/appending
+                                let pos_pen = if pos == 0 || pos == bytes.len() { 1.35 } else { 0.95 };
+                                let score = literal_spatial - pos_pen + entry.log_freq * 0.65 + boost;
+                                let formatted = Self::apply_casing(&entry.display, initial_shifted, all_caps);
+                                Self::upsert_candidate(&mut scored, formatted, score, true);
+                            }
+                        }
+                    }
+                }
+            }
+
             // Single keyboard-adjacent substitution (catches cross-row thumb drops like `wokld` -> `would`, `everythjng` -> `everything`)
             if !raw_is_known_clean && bytes.len() <= 18 {
                 let mut alpha_centers = [(0.0_f32, 0.0_f32); 26];

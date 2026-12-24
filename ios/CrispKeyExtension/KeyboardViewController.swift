@@ -674,21 +674,24 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
         let dropped = (payload == nil) || (payload!.insert.isEmpty && payload!.delete_back == 0 && !payload!.layout_changed && !payload!.globe && nearestLabel != "⇧")
         if dropped { diagDrops += 1 }
         if diagnosticsEnabled {
-            let zone = wasRescuedCancel ? "EDGE-RESCUED" : (wasInKeyBox ? "ON-KEY" : "GAP→HIT")
-            let driftStr = String(format: "%.2f", driftNorm)
+            let zone = wasRescuedCancel ? "EDGE" : (wasInKeyBox ? "KEY" : "GAP")
             let msStr = String(format: "%.1fms", dtMs)
-            diagLabel.text = "\(nearestLabel) · \(zone) · d=\(driftStr) · \(msStr) | gaps:\(diagGapTaps) drops:\(diagDrops)"
+            diagLabel.text = "\(nearestLabel) · \(zone) · \(msStr) | B:\(keyCanvas.totalTouchesBegan) T:\(diagTotalTaps) G:\(diagGapTaps) D:\(diagDrops)"
         }
     }
 
-    func canvasDidSwipe(normalizedPoints: [CGPoint], timestampMs: UInt64) {
+    func canvasDidSwipe(normalizedPoints: [CGPoint], timestampMs: UInt64) -> Bool {
         if hapticsEnabled {
             selectionHaptic.selectionChanged()
             selectionHaptic.prepare()
         }
-        if let payload = engine.onSwipe(normalizedPoints: normalizedPoints, timestampMs: timestampMs) {
+        if let payload = engine.onSwipe(normalizedPoints: normalizedPoints, timestampMs: timestampMs),
+           !payload.insert.isEmpty
+        {
             applyAction(payload)
+            return true
         }
+        return false
     }
 
     func canvasDidTrackpadSpacebar(deltaXNorm: CGFloat) {
@@ -753,7 +756,7 @@ protocol MultiThumbCanvasDelegate: AnyObject {
         wasRescuedCancel: Bool,
         nearestLabel: String
     )
-    func canvasDidSwipe(normalizedPoints: [CGPoint], timestampMs: UInt64)
+    func canvasDidSwipe(normalizedPoints: [CGPoint], timestampMs: UInt64) -> Bool
     func canvasDidTrackpadSpacebar(deltaXNorm: CGFloat)
     func canvasDidScrubBackspace(totalDeltaXNorm: CGFloat)
     func canvasDidRepeatBackspace(wholeWord: Bool)
@@ -765,6 +768,7 @@ final class MultiThumbCanvasView: UIView {
     weak var delegate: MultiThumbCanvasDelegate?
     var swipeEnabled: Bool = true
     var showTapDots: Bool = true
+    var totalTouchesBegan: Int = 0
     private var symbolCache: [String: UIImage] = [:]
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
@@ -802,7 +806,7 @@ final class MultiThumbCanvasView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
-        isExclusiveTouch = true
+        isExclusiveTouch = false
         backgroundColor = .clear
 
         swipeRibbonLayer.fillColor = nil
@@ -1155,6 +1159,7 @@ final class MultiThumbCanvasView: UIView {
         }
 
         for touch in touches {
+            totalTouchesBegan += 1
             let pt = touch.location(in: self)
             if let gRect = expandGutterRect, gRect.contains(pt) {
                 delegate?.canvasDidExpandFullWidth()
@@ -1212,7 +1217,11 @@ final class MultiThumbCanvasView: UIView {
             state.cumulativeArcNorm += stepArc
             state.pathPoints.append(pt)
 
-            if state.nearestKind == "space" && abs(dxTotalNorm) > 0.03 {
+            let nowMs = UInt64(ProcessInfo.processInfo.systemUptime * 1000.0)
+            let holdMs = nowMs >= state.downTimeMs ? (nowMs - state.downTimeMs) : 0
+            let spanNorm = hypot((pt.x - state.downPoint.x) / bounds.width, (pt.y - state.downPoint.y) / bounds.height)
+
+            if state.nearestKind == "space" && (state.isTrackpadPanning || (holdMs >= 220 && abs(dxTotalNorm) > 0.03) || abs(dxTotalNorm) > 0.10) {
                 state.longPressTimer?.invalidate()
                 state.isTrackpadPanning = true
                 delegate?.canvasDidTrackpadSpacebar(deltaXNorm: dxStepNorm)
@@ -1223,7 +1232,8 @@ final class MultiThumbCanvasView: UIView {
                         && activeTouches.count == 1
                         && state.nearestKind == "char"
                         && !(layoutSnapshot?.symbols_mode ?? false)
-                        && state.cumulativeArcNorm >= 0.22
+                        && state.cumulativeArcNorm >= 0.28
+                        && spanNorm >= 0.14
             {
                 state.longPressTimer?.invalidate()
                 state.isSwiping = true
@@ -1249,7 +1259,10 @@ final class MultiThumbCanvasView: UIView {
                     CGPoint(x: max(0, min(1, $0.x / bounds.width)), y: max(0, min(1, $0.y / bounds.height)))
                 }
                 let nowMs = UInt64(ProcessInfo.processInfo.systemUptime * 1000.0)
-                delegate?.canvasDidSwipe(normalizedPoints: normPts, timestampMs: nowMs)
+                let swipedOK = delegate?.canvasDidSwipe(normalizedPoints: normPts, timestampMs: nowMs) ?? false
+                if !swipedOK {
+                    commitTouchTap(state, endPoint: state.downPoint, isLongPress: false)
+                }
                 continue
             }
 

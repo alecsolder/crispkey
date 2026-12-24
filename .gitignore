@@ -4,6 +4,7 @@ rust-core/target/
 # Generated iOS build artifacts & Xcode project
 ios/lib/
 ios/build/
+ios/build-sim/
 ios/Payload/
 ios/CrispKey.xcodeproj/
 ios/*.ipa
