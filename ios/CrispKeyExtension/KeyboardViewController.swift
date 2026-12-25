@@ -119,6 +119,15 @@ final class KeyboardViewController: UIInputViewController {
     private var dictFetchOffset: Int = 0
     private var dictPrefsLoaded: Bool = false
 
+    // Real-world miss & key-offset telemetry (skips secure/password fields, syncs to Mac Typing Lab)
+    private static let telemetryEndpoint = URL(string: "https://vanessas-imac.tail481d58.ts.net/sites/open/typing/api/keyboard-events")!
+    private var telemetryQueue: [[String: Any]] = []
+    private var telemetryFlushing = false
+    private var lastTelemetryFlushUptime: TimeInterval = 0
+    private var currentWordGapMisses = 0
+    private var currentWordPrev: String = ""
+    private var lastCommittedForRetry: String = ""
+
     override func loadView() {
         self.inputView = ClickableInputView(frame: .zero, inputViewStyle: .keyboard)
     }
@@ -134,6 +143,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         syncUserPreferences()
         loadDictionaryPrefs()
+        loadTelemetryQueue()
         reloadLayoutFromRust()
         refreshHapticGenerators()
         NotificationCenter.default.addObserver(
@@ -249,9 +259,95 @@ final class KeyboardViewController: UIInputViewController {
         ud.set(Array(neverAskWords), forKey: "crisp_neverAskWords")
     }
 
+    // MARK: - Privacy-Safe Key & Word Miss Telemetry
+
+    private var isSensitiveField: Bool {
+        if textDocumentProxy.isSecureTextEntry == true { return true }
+        if let ct = textDocumentProxy.textContentType {
+            switch ct {
+            case .password, .newPassword, .oneTimeCode, .creditCardNumber:
+                return true
+            default:
+                if #available(iOS 17.0, *) {
+                    if ct == .creditCardSecurityCode || ct == .creditCardExpiration ||
+                       ct == .creditCardExpirationMonth || ct == .creditCardExpirationYear ||
+                       ct == .creditCardName || ct == .creditCardType {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private func loadTelemetryQueue() {
+        if let saved = UserDefaults.standard.array(forKey: "crisp_telemetry_queue") as? [[String: Any]] {
+            telemetryQueue = Array(saved.suffix(600))
+        }
+    }
+
+    private func saveTelemetryQueue() {
+        let capped = Array(telemetryQueue.suffix(600))
+        telemetryQueue = capped
+        UserDefaults.standard.set(capped, forKey: "crisp_telemetry_queue")
+    }
+
+    private func enqueueTelemetry(_ event: [String: Any]) {
+        guard !isSensitiveField else { return }
+        telemetryQueue.append(event)
+        if telemetryQueue.count > 600 {
+            telemetryQueue.removeFirst(telemetryQueue.count - 600)
+        }
+        flushTelemetryIfNeeded(force: false)
+    }
+
+    private func extractLastWord(from text: String) -> String {
+        let tokens = text.split { !($0.isLetter || $0 == "'") }
+        guard let last = tokens.last else { return "" }
+        let s = String(last).lowercased()
+        return s.count <= 24 ? s : ""
+    }
+
+    private func flushTelemetryIfNeeded(force: Bool) {
+        guard !telemetryFlushing, !telemetryQueue.isEmpty else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force {
+            guard telemetryQueue.count >= 25, (now - lastTelemetryFlushUptime) >= 20.0 else { return }
+        }
+        let batch = Array(telemetryQueue.prefix(200))
+        guard let body = try? JSONSerialization.data(withJSONObject: ["events": batch]) else { return }
+
+        telemetryFlushing = true
+        lastTelemetryFlushUptime = now
+        var req = URLRequest(url: Self.telemetryEndpoint)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 6.0
+        req.httpBody = body
+
+        let batchCount = batch.count
+        URLSession.shared.dataTask(with: req) { [weak self] _, resp, err in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.telemetryFlushing = false
+                if err == nil, let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                    let dropN = min(batchCount, self.telemetryQueue.count)
+                    if dropN > 0 {
+                        self.telemetryQueue.removeFirst(dropN)
+                        self.saveTelemetryQueue()
+                    }
+                } else {
+                    self.saveTelemetryQueue()
+                }
+            }
+        }.resume()
+    }
+
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         persistLearnedModels()
+        saveTelemetryQueue()
+        flushTelemetryIfNeeded(force: true)
     }
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
@@ -1323,7 +1419,9 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
         isLongPress: Bool,
         wasInKeyBox: Bool,
         wasRescuedCancel: Bool,
-        nearestLabel: String
+        nearestLabel: String,
+        keyDxNorm: CGFloat,
+        keyDyNorm: CGFloat
     ) {
         let t0 = ProcessInfo.processInfo.systemUptime
         hideLearnPromptBar()
@@ -1346,6 +1444,13 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
             }
         }
 
+        let prevActiveBeforeTap = lastEngineActiveWord
+        let beforeTextPreTap = textDocumentProxy.documentContextBeforeInput ?? ""
+        if prevActiveBeforeTap.isEmpty {
+            currentWordPrev = extractLastWord(from: beforeTextPreTap)
+            currentWordGapMisses = 0
+        }
+
         let payload = engine.onTap(
             xDown: xNorm,
             yDown: yNorm,
@@ -1355,6 +1460,50 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
         )
         if let payload = payload {
             applyAction(payload)
+        }
+
+        // Record privacy-safe tap + word-commit telemetry
+        if !isSensitiveField {
+            let epochMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            let dxR = Double((keyDxNorm * 100.0).rounded() / 100.0)
+            let dyR = Double((keyDyNorm * 100.0).rounded() / 100.0)
+            var tapEv: [String: Any] = [
+                "t": "tap",
+                "k": nearestLabel.lowercased(),
+                "dx": dxR,
+                "dy": dyR,
+                "hit": wasInKeyBox,
+                "ts": epochMs,
+            ]
+            if !wasInKeyBox {
+                currentWordGapMisses += 1
+                if let act = payload?.active_word, !act.isEmpty, act.count <= 24 {
+                    tapEv["w"] = act
+                }
+            }
+            enqueueTelemetry(tapEv)
+
+            if let payload = payload, !prevActiveBeforeTap.isEmpty, payload.active_word.isEmpty {
+                let insertedClean = payload.insert.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                let committed = (payload.delete_back > 0 && !insertedClean.isEmpty) ? insertedClean : prevActiveBeforeTap
+                let corrected = (payload.delete_back > 0 && committed.caseInsensitiveCompare(prevActiveBeforeTap) != .orderedSame)
+                if corrected || currentWordGapMisses > 0 {
+                    var wordEv: [String: Any] = [
+                        "t": "word",
+                        "raw": prevActiveBeforeTap,
+                        "word": committed,
+                        "misses": currentWordGapMisses,
+                        "corrected": corrected,
+                        "ts": epochMs,
+                    ]
+                    if !currentWordPrev.isEmpty {
+                        wordEv["prev"] = currentWordPrev
+                    }
+                    enqueueTelemetry(wordEv)
+                }
+                lastCommittedForRetry = committed
+                currentWordGapMisses = 0
+            }
         }
         let dtMs = (ProcessInfo.processInfo.systemUptime - t0) * 1000.0
         diagTotalTaps += 1
@@ -1429,6 +1578,22 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
         fireSelectionHaptic()
         if let payload = engine.cycleLastWord() {
             applyAction(payload)
+            if !isSensitiveField {
+                let toWord = payload.insert.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+                if !toWord.isEmpty {
+                    var ev: [String: Any] = [
+                        "t": "retry",
+                        "from": lastCommittedForRetry,
+                        "to": toWord,
+                        "ts": Int64(Date().timeIntervalSince1970 * 1000.0),
+                    ]
+                    if !currentWordPrev.isEmpty {
+                        ev["prev"] = currentWordPrev
+                    }
+                    enqueueTelemetry(ev)
+                    lastCommittedForRetry = toWord
+                }
+            }
         }
     }
 
@@ -1449,7 +1614,9 @@ protocol MultiThumbCanvasDelegate: AnyObject {
         isLongPress: Bool,
         wasInKeyBox: Bool,
         wasRescuedCancel: Bool,
-        nearestLabel: String
+        nearestLabel: String,
+        keyDxNorm: CGFloat,
+        keyDyNorm: CGFloat
     )
     func canvasDidSwipe(normalizedPoints: [CGPoint], timestampMs: UInt64) -> Bool
     func canvasDidTrackpadSpacebar(deltaXNorm: CGFloat)
@@ -2087,10 +2254,16 @@ final class MultiThumbCanvasView: UIView {
 
         let nearest = findNearestKey(xNorm: xDown, yNorm: yDown)
         let inBox: Bool
+        let keyDxNorm: CGFloat
+        let keyDyNorm: CGFloat
         if let k = nearest {
             inBox = (xDown >= k.x && xDown <= k.x + k.w && yDown >= k.y && yDown <= k.y + k.h)
+            keyDxNorm = (xDown - (k.x + k.w * 0.5)) / max(k.w, 0.001)
+            keyDyNorm = (yDown - (k.y + k.h * 0.5)) / max(k.h, 0.001)
         } else {
             inBox = false
+            keyDxNorm = 0
+            keyDyNorm = 0
         }
         let label = nearest.map { k -> String in
             switch k.kind {
@@ -2115,7 +2288,9 @@ final class MultiThumbCanvasView: UIView {
             isLongPress: isLongPress,
             wasInKeyBox: inBox,
             wasRescuedCancel: wasRescuedCancel,
-            nearestLabel: label
+            nearestLabel: label,
+            keyDxNorm: keyDxNorm,
+            keyDyNorm: keyDyNorm
         )
     }
 
