@@ -129,6 +129,7 @@ final class KeyboardViewController: UIInputViewController {
     private var currentWordGapMisses = 0
     private var currentWordPrev: String = ""
     private var lastCommittedForRetry: String = ""
+    private var recentTapsRing: [[String: Any]] = []
 
     override func loadView() {
         self.inputView = ClickableInputView(frame: .zero, inputViewStyle: .keyboard)
@@ -1504,6 +1505,10 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
                     tapEv["w"] = act
                 }
             }
+            recentTapsRing.append(tapEv)
+            if recentTapsRing.count > 20 {
+                recentTapsRing.removeFirst(recentTapsRing.count - 20)
+            }
             enqueueTelemetry(tapEv)
 
             if let payload = payload, !prevActiveBeforeTap.isEmpty, payload.active_word.isEmpty {
@@ -1620,7 +1625,35 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
         }
     }
 
-    func canvasDidTapDictionaryButton() {
+    func canvasDidTapFlagButton() {
+        fireRigidHaptic()
+        let before = String((textDocumentProxy.documentContextBeforeInput ?? "").suffix(100))
+        let flagEv: [String: Any] = [
+            "t": "flag",
+            "before": before,
+            "active": lastEngineActiveWord,
+            "lastCommitted": lastCommittedForRetry,
+            "recentTaps": recentTapsRing,
+            "ts": Int64(Date().timeIntervalSince1970 * 1000.0),
+        ]
+        if !isSensitiveField {
+            telemetryQueue.append(flagEv)
+            saveTelemetryQueue()
+            telemetryBackoffUntil = 0
+            flushTelemetryIfNeeded(force: true)
+        }
+        let prevDiag = diagLabel.text
+        let wasHidden = diagLabel.isHidden
+        diagLabel.isHidden = false
+        diagLabel.text = "🚩 Flagged for review! (hold 🚩 for My Words)"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+            guard let self = self else { return }
+            self.diagLabel.text = prevDiag
+            self.diagLabel.isHidden = wasHidden
+        }
+    }
+
+    func canvasDidLongPressFlagButton() {
         fireSelectionHaptic()
         openDictReviewDrawer()
     }
@@ -1648,7 +1681,8 @@ protocol MultiThumbCanvasDelegate: AnyObject {
     func canvasDidExpandFullWidth()
     func canvasDidTapEmojiButton()
     func canvasDidTapRetryButton()
-    func canvasDidTapDictionaryButton()
+    func canvasDidTapFlagButton()
+    func canvasDidLongPressFlagButton()
 }
 
 final class MultiThumbCanvasView: UIView {
@@ -1802,8 +1836,8 @@ final class MultiThumbCanvasView: UIView {
                 retryKeyRect = retryFrame
 
                 let retryLayer = makeKeycapLayer(frame: retryFrame, fill: specialFill)
-                let leftSymPrimary = snap.symbols_mode ? "book.closed" : "arrow.trianglehead.2.clockwise"
-                let leftSymFallback = snap.symbols_mode ? "book" : "arrow.2.circlepath"
+                let leftSymPrimary = snap.symbols_mode ? "flag" : "arrow.trianglehead.2.clockwise"
+                let leftSymFallback = snap.symbols_mode ? "flag.fill" : "arrow.2.circlepath"
                 if let img = renderedSymbolImage(
                     named: leftSymPrimary,
                     pointSize: 18,
@@ -2087,7 +2121,18 @@ final class MultiThumbCanvasView: UIView {
             }
             if let rRect = retryKeyRect, rRect.insetBy(dx: -3, dy: -4).contains(pt) {
                 if layoutSnapshot?.symbols_mode == true {
-                    delegate?.canvasDidTapDictionaryButton()
+                    let id = ObjectIdentifier(touch)
+                    let timer = Timer.scheduledTimer(withTimeInterval: 0.38, repeats: false) { [weak self] _ in
+                        self?.handleLongPressFired(for: id)
+                    }
+                    activeTouches[id] = ActiveTouchState(
+                        downPoint: pt,
+                        lastPoint: pt,
+                        downTimeMs: nowMs,
+                        nearestKind: "sym_flag",
+                        pathPoints: [pt],
+                        longPressTimer: timer
+                    )
                 } else {
                     delegate?.canvasDidTapRetryButton()
                 }
@@ -2193,6 +2238,10 @@ final class MultiThumbCanvasView: UIView {
             if state.didTriggerLongPress || state.isTrackpadPanning || state.didRepeatBackspace {
                 continue
             }
+            if state.nearestKind == "sym_flag" {
+                delegate?.canvasDidTapFlagButton()
+                continue
+            }
             let endPt = touch.location(in: self)
             if state.isBackspaceScrubbing {
                 let totalDxNorm = (endPt.x - state.downPoint.x) / max(bounds.width, 1)
@@ -2211,6 +2260,12 @@ final class MultiThumbCanvasView: UIView {
             guard let state = activeTouches.removeValue(forKey: id) else { continue }
             state.longPressTimer?.invalidate()
             // Rescue ANY non-swiping, non-longpress touch that iOS cancels (no 240ms cap!)
+            if state.nearestKind == "sym_flag" {
+                if !state.didTriggerLongPress {
+                    delegate?.canvasDidTapFlagButton()
+                }
+                continue
+            }
             if !state.isSwiping && !state.didTriggerLongPress && !state.isTrackpadPanning && !state.didRepeatBackspace {
                 commitTouchTap(state, endPoint: state.lastPoint, isLongPress: false, wasRescuedCancel: true)
             }
@@ -2243,6 +2298,10 @@ final class MultiThumbCanvasView: UIView {
         state.didTriggerLongPress = true
         activeTouches[id] = state
         popupLayer.isHidden = true
+        if state.nearestKind == "sym_flag" {
+            delegate?.canvasDidLongPressFlagButton()
+            return
+        }
         commitTouchTap(state, endPoint: state.downPoint, isLongPress: true)
     }
 
