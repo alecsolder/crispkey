@@ -124,6 +124,8 @@ final class KeyboardViewController: UIInputViewController {
     private var telemetryQueue: [[String: Any]] = []
     private var telemetryFlushing = false
     private var lastTelemetryFlushUptime: TimeInterval = 0
+    private var telemetryBackoffUntil: TimeInterval = 0
+    private var telemetryDebounceTimer: Timer?
     private var currentWordGapMisses = 0
     private var currentWordPrev: String = ""
     private var lastCommittedForRetry: String = ""
@@ -298,7 +300,16 @@ final class KeyboardViewController: UIInputViewController {
         if telemetryQueue.count > 600 {
             telemetryQueue.removeFirst(telemetryQueue.count - 600)
         }
-        flushTelemetryIfNeeded(force: false)
+        scheduleLiveTelemetryFlush()
+    }
+
+    private func scheduleLiveTelemetryFlush() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now < telemetryBackoffUntil { return }
+        telemetryDebounceTimer?.invalidate()
+        telemetryDebounceTimer = Timer.scheduledTimer(withTimeInterval: 0.14, repeats: false) { [weak self] _ in
+            self?.flushTelemetryIfNeeded(force: true)
+        }
     }
 
     private func extractLastWord(from text: String) -> String {
@@ -312,7 +323,9 @@ final class KeyboardViewController: UIInputViewController {
         guard !telemetryFlushing, !telemetryQueue.isEmpty else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if !force {
-            guard telemetryQueue.count >= 25, (now - lastTelemetryFlushUptime) >= 20.0 else { return }
+            guard now >= telemetryBackoffUntil, telemetryQueue.count >= 25, (now - lastTelemetryFlushUptime) >= 20.0 else { return }
+        } else if now < telemetryBackoffUntil {
+            return
         }
         let batch = Array(telemetryQueue.prefix(200))
         guard let body = try? JSONSerialization.data(withJSONObject: ["events": batch]) else { return }
@@ -322,7 +335,7 @@ final class KeyboardViewController: UIInputViewController {
         var req = URLRequest(url: Self.telemetryEndpoint)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.timeoutInterval = 6.0
+        req.timeoutInterval = 3.5
         req.httpBody = body
 
         let batchCount = batch.count
@@ -331,12 +344,17 @@ final class KeyboardViewController: UIInputViewController {
                 guard let self = self else { return }
                 self.telemetryFlushing = false
                 if err == nil, let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                    self.telemetryBackoffUntil = 0
                     let dropN = min(batchCount, self.telemetryQueue.count)
                     if dropN > 0 {
                         self.telemetryQueue.removeFirst(dropN)
                         self.saveTelemetryQueue()
                     }
+                    if !self.telemetryQueue.isEmpty {
+                        self.scheduleLiveTelemetryFlush()
+                    }
                 } else {
+                    self.telemetryBackoffUntil = ProcessInfo.processInfo.systemUptime + 30.0
                     self.saveTelemetryQueue()
                 }
             }
@@ -1467,12 +1485,17 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
             let epochMs = Int64(Date().timeIntervalSince1970 * 1000.0)
             let dxR = Double((keyDxNorm * 100.0).rounded() / 100.0)
             let dyR = Double((keyDyNorm * 100.0).rounded() / 100.0)
+            let xR = Double((xNorm * 1000.0).rounded() / 1000.0)
+            let yR = Double((yNorm * 1000.0).rounded() / 1000.0)
             var tapEv: [String: Any] = [
                 "t": "tap",
                 "k": nearestLabel.lowercased(),
+                "x": xR,
+                "y": yR,
                 "dx": dxR,
                 "dy": dyR,
                 "hit": wasInKeyBox,
+                "rescued": wasRescuedCancel,
                 "ts": epochMs,
             ]
             if !wasInKeyBox {
