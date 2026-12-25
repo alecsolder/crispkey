@@ -49,6 +49,7 @@ size_t crisp_engine_on_swipe(
 );
 
 size_t crisp_engine_accept_candidate(CrispEngine* engine, uint32_t slot_index);
+size_t crisp_engine_cycle_last_word(CrispEngine* engine);
 size_t crisp_engine_on_backspace_scrub(CrispEngine* engine, float delta_x_norm);
 int32_t crisp_engine_on_spacebar_trackpad(CrispEngine* engine, float delta_x_norm);
 size_t crisp_engine_wrap_pair(

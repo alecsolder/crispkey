@@ -179,7 +179,7 @@ final class KeyboardViewController: UIInputViewController {
             // Pro Max (width >= 420pt): 256pt -> glass top 609pt, 4x45pt keys (661..874pt)
             // Standard Pro (width < 420pt): 248pt -> 4x43pt keys
             let isProMax = UIScreen.main.bounds.width >= 420
-            let base: CGFloat = isProMax ? 262 : 252
+            let base: CGFloat = isProMax ? 258 : 250
             target = showNumberRowPref ? (base + 44) : base
         }
         heightConstraint?.constant = target
@@ -239,7 +239,7 @@ final class KeyboardViewController: UIInputViewController {
         view.clipsToBounds = false
         view.isMultipleTouchEnabled = true
         let isProMax = UIScreen.main.bounds.width >= 420
-        let baseH: CGFloat = isProMax ? 262 : 252
+        let baseH: CGFloat = isProMax ? 258 : 250
         let totalHeight: CGFloat = showNumberRow ? (baseH + 44) : baseH
         let hc = view.heightAnchor.constraint(equalToConstant: totalHeight)
         hc.priority = UILayoutPriority(999)
@@ -311,11 +311,11 @@ final class KeyboardViewController: UIInputViewController {
         setupPaletteDrawer()
 
         NSLayoutConstraint.activate([
-            // Keep strictly inside view.bounds so the active suggestion pill is never clipped at the top
-            candidateBar.topAnchor.constraint(equalTo: view.topAnchor, constant: 2),
+            // Keep strictly inside view.bounds with tight 32pt height
+            candidateBar.topAnchor.constraint(equalTo: view.topAnchor, constant: 0),
             candidateBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
             candidateBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
-            candidateBar.heightAnchor.constraint(equalToConstant: 34),
+            candidateBar.heightAnchor.constraint(equalToConstant: 32),
 
             diagToggleButton.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
             diagToggleButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4),
@@ -933,6 +933,16 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
         }
         togglePaletteDrawer()
     }
+
+    func canvasDidTapRetryButton() {
+        if hapticsEnabled {
+            selectionHaptic.selectionChanged()
+            selectionHaptic.prepare()
+        }
+        if let payload = engine.cycleLastWord() {
+            applyAction(payload)
+        }
+    }
 }
 
 // MARK: - 120Hz CoreAnimation Multi-Thumb + Glowing Swipe Ribbon Surface
@@ -954,6 +964,7 @@ protocol MultiThumbCanvasDelegate: AnyObject {
     func canvasDidRepeatBackspace(wholeWord: Bool)
     func canvasDidExpandFullWidth()
     func canvasDidTapEmojiButton()
+    func canvasDidTapRetryButton()
 }
 
 final class MultiThumbCanvasView: UIView {
@@ -993,6 +1004,7 @@ final class MultiThumbCanvasView: UIView {
     private let swipeRibbonLayer = CAShapeLayer()
     private var expandGutterRect: CGRect?
     private var emojiKeyRect: CGRect?
+    private var retryKeyRect: CGRect?
     private var activeTouches: [ObjectIdentifier: ActiveTouchState] = [:]
 
     override init(frame: CGRect) {
@@ -1050,6 +1062,7 @@ final class MultiThumbCanvasView: UIView {
         keyLayers.removeAll(keepingCapacity: true)
         expandGutterRect = nil
         emojiKeyRect = nil
+        retryKeyRect = nil
 
         let W = bounds.width
         let H = bounds.height
@@ -1097,10 +1110,50 @@ final class MultiThumbCanvasView: UIView {
                 continue
             }
 
-            let frame: CGRect
+            // Left third of the spacebar zone is a dedicated Retry/Cycle Autocorrect button (`↻`) for the left thumb;
+            // right two-thirds is the CrispKey spacebar for the right thumb!
             if key.kind == "space" && snap.one_handed == 0 {
-                frame = CGRect(x: 0.2620 * W, y: key.y * H, width: 0.4755 * W, height: key.h * H)
-            } else if key.kind == "return" && snap.one_handed == 0 {
+                let retryFrame = CGRect(x: 0.2620 * W, y: key.y * H, width: 0.1450 * W, height: key.h * H)
+                let spaceFrame = CGRect(x: 0.4205 * W, y: key.y * H, width: 0.3170 * W, height: key.h * H)
+                retryKeyRect = retryFrame
+
+                let retryLayer = makeKeycapLayer(frame: retryFrame, fill: specialFill)
+                if let img = renderedSymbolImage(
+                    named: "arrow.trianglehead.2.clockwise",
+                    pointSize: 18,
+                    color: UIColor(cgColor: textColor)
+                ) ?? renderedSymbolImage(
+                    named: "arrow.2.circlepath",
+                    pointSize: 18,
+                    color: UIColor(cgColor: textColor)
+                ) {
+                    let iconLayer = CALayer()
+                    iconLayer.contents = img.cgImage
+                    iconLayer.contentsGravity = .center
+                    iconLayer.contentsScale = img.scale
+                    iconLayer.frame = CGRect(origin: .zero, size: retryFrame.size)
+                    retryLayer.addSublayer(iconLayer)
+                }
+                layer.addSublayer(retryLayer)
+                keyLayers.append(retryLayer)
+
+                let spaceLayer = makeKeycapLayer(frame: spaceFrame, fill: alphaFill)
+                let labelColor = UIColor(cgColor: textColor).withAlphaComponent(theme == .light ? 0.34 : 0.42)
+                let spaceTxt = makeCenteredTextLayer(
+                    text: "CrispKey",
+                    fontSize: 13,
+                    weight: .medium,
+                    color: labelColor,
+                    in: spaceFrame.size
+                )
+                spaceLayer.addSublayer(spaceTxt)
+                layer.addSublayer(spaceLayer)
+                keyLayers.append(spaceLayer)
+                continue
+            }
+
+            let frame: CGRect
+            if key.kind == "return" && snap.one_handed == 0 {
                 frame = CGRect(x: 0.7525 * W, y: key.y * H, width: 0.2310 * W, height: key.h * H)
             } else {
                 frame = CGRect(x: key.x * W, y: key.y * H, width: key.w * W, height: key.h * H)
@@ -1344,6 +1397,10 @@ final class MultiThumbCanvasView: UIView {
             }
             if let eRect = emojiKeyRect, eRect.contains(pt) {
                 delegate?.canvasDidTapEmojiButton()
+                continue
+            }
+            if let rRect = retryKeyRect, rRect.insetBy(dx: -3, dy: -4).contains(pt) {
+                delegate?.canvasDidTapRetryButton()
                 continue
             }
 

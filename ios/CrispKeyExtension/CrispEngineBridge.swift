@@ -156,6 +156,12 @@ final class CrispEngineBridge {
         return decodeCurrentBuffer(ptr: ptr, len: len, as: CrispActionPayload.self)
     }
 
+    func cycleLastWord() -> CrispActionPayload? {
+        guard let ptr = raw else { return nil }
+        let len = crisp_engine_cycle_last_word(ptr)
+        return decodeCurrentBuffer(ptr: ptr, len: len, as: CrispActionPayload.self)
+    }
+
     func onBackspaceScrub(deltaXNorm: CGFloat) -> CrispActionPayload? {
         guard let ptr = raw else { return nil }
         let len = crisp_engine_on_backspace_scrub(ptr, Float(deltaXNorm))

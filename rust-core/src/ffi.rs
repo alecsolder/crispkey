@@ -187,6 +187,14 @@ pub unsafe extern "C" fn crisp_engine_accept_candidate(
 /// # Safety
 /// `engine` must be valid.
 #[no_mangle]
+pub unsafe extern "C" fn crisp_engine_cycle_last_word(engine: *mut CrispEngine) -> usize {
+    let Some(eng) = engine.as_mut() else { return 0 };
+    eng.cycle_last_word().len()
+}
+
+/// # Safety
+/// `engine` must be valid.
+#[no_mangle]
 pub unsafe extern "C" fn crisp_engine_on_backspace_scrub(
     engine: *mut CrispEngine,
     delta_x_norm: f32,

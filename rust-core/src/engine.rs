@@ -46,6 +46,15 @@ struct JustSwipedState {
     had_leading_space: bool,
 }
 
+/// Tracks the most recently committed word + its ranked alternatives so tapping the
+/// Retry/Cycle button on the left third of the spacebar swaps it in-place through alternatives.
+#[derive(Clone, Debug)]
+struct LastCommittedWord {
+    alternatives: Vec<String>,
+    current_idx: usize,
+    delim: String,
+}
+
 pub struct CrispEngine {
     pub layout: KeyboardLayout,
     pub lexicon: Lexicon,
@@ -69,6 +78,7 @@ pub struct CrispEngine {
 
     /// Stores `(original_raw, committed_replacement_with_delim, was_auto_sentence_shift)`
     last_autocorrect_undo: Option<(String, String, bool)>,
+    last_committed_word: Option<LastCommittedWord>,
     just_swiped: Option<JustSwipedState>,
     last_space_ms: u64,
     last_shift_ms: u64,
@@ -100,6 +110,7 @@ impl CrispEngine {
             prev_word_lower: None,
             context_tail: String::with_capacity(160),
             last_autocorrect_undo: None,
+            last_committed_word: None,
             just_swiped: None,
             last_space_ms: 0,
             last_shift_ms: 0,
@@ -416,6 +427,7 @@ impl CrispEngine {
         self.active_taps.clear();
         self.candidates.clear();
         self.last_autocorrect_undo = None;
+        self.last_committed_word = None;
         self.just_swiped = None;
         self.context_tail.clear();
 
@@ -1191,7 +1203,7 @@ impl CrispEngine {
             res.insert = committed.clone();
             self.context_tail.push_str(&committed);
             let auto_shifted = self.active_initial_shift && !self.active_all_caps;
-            self.last_autocorrect_undo = Some((orig, committed, auto_shifted));
+            self.last_autocorrect_undo = Some((orig.clone(), committed, auto_shifted));
         } else {
             res.insert.push(delim);
             self.context_tail.push(delim);
@@ -1217,10 +1229,77 @@ impl CrispEngine {
             self.prev_word_lower = Some(last_alpha);
         }
 
+        // Record alternatives for 1-tap Retry/Cycle button on the left third of the spacebar
+        let mut cycle_alts: Vec<String> = Vec::with_capacity(self.candidates.len() + 2);
+        cycle_alts.push(final_word.clone());
+        for c in &self.candidates {
+            if !cycle_alts.iter().any(|x| x == &c.text) {
+                cycle_alts.push(c.text.clone());
+            }
+        }
+        if !cycle_alts.iter().any(|x| x == &orig) {
+            cycle_alts.push(orig.clone());
+        }
+        if cycle_alts.len() > 1 {
+            self.last_committed_word = Some(LastCommittedWord {
+                alternatives: cycle_alts,
+                current_idx: 0,
+                delim: delim.to_string(),
+            });
+        } else {
+            self.last_committed_word = None;
+        }
+
         self.active_raw.clear();
         self.active_taps.clear();
         self.candidates.clear();
         self.showing_next_word_preds = false;
+    }
+
+    /// Cycles the most recently committed word in-place through its ranked candidate alternatives
+    /// (`committed -> alt1 -> alt2 -> literal -> ...`). If currently mid-word, accepts the next
+    /// candidate instead.
+    pub fn cycle_last_word(&mut self) -> &str {
+        let mut res = ActionResult {
+            delete_back: 0,
+            insert: String::new(),
+            cursor_delta: 0,
+            trigger_globe: false,
+            layout_changed: false,
+        };
+
+        // If user is mid-word, cycle straight to the first alternative that differs from `active_raw`
+        if !self.active_raw.is_empty() {
+            if let Some(alt_idx) = self.candidates.iter().position(|c| c.text != self.active_raw) {
+                return self.accept_candidate(alt_idx);
+            }
+            return self.write_action_json(res);
+        }
+
+        if let Some(ref mut last) = self.last_committed_word {
+            if last.alternatives.len() > 1 {
+                let old_word = last.alternatives[last.current_idx].clone();
+                let next_idx = (last.current_idx + 1) % last.alternatives.len();
+                let new_word = last.alternatives[next_idx].clone();
+                let delim = last.delim.clone();
+                last.current_idx = next_idx;
+
+                let del_chars = old_word.chars().count() + delim.chars().count();
+                for _ in 0..del_chars {
+                    self.context_tail.pop();
+                }
+                let replacement = format!("{}{}", new_word, delim);
+                self.context_tail.push_str(&replacement);
+                res.delete_back = del_chars;
+                res.insert = replacement;
+                self.last_autocorrect_undo = None;
+                self.just_swiped = None;
+                self.prev_word_lower = Self::extract_last_completed_word(&self.context_tail);
+                self.update_auto_shift_from_tail();
+                self.populate_next_word_candidates();
+            }
+        }
+        self.write_action_json(res)
     }
 
     fn populate_next_word_candidates(&mut self) {
