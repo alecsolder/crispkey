@@ -273,10 +273,10 @@ mod tests {
     #[test]
     fn test_never_rewrites_committed_words_and_preserves_valid_words() {
         let mut vp = VirtualProxy::new(true);
-        for ch in "iphone keyboard is making me lose my mind ".chars() {
+        for ch in "iphone keyboard is making me lose my mind fill hill bill sand ".chars() {
             vp.tap_char_offset(ch, 0.0, 0.0);
         }
-        assert_eq!(vp.text(), "iPhone keyboard is making me lose my mind ");
+        assert_eq!(vp.text(), "iPhone keyboard is making me lose my mind fill hill bill sand ");
     }
 
     #[test]

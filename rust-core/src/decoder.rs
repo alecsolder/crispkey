@@ -280,28 +280,32 @@ impl Decoder {
 
         // 3. Adjacent Thumb Transpositions (`teh` -> `the`, `taht` -> `that`, `jsut` -> `just`)
         // & single missing-letter / extra-letter edits
+        let raw_is_in_dict = lexicon.exact_word_id(&raw_lower).is_some();
         if (2..=28).contains(&raw_lower.len()) {
             let bytes = raw_lower.as_bytes();
-            // Transpositions
-            for i in 0..(bytes.len() - 1) {
-                if bytes[i] == bytes[i + 1] {
-                    continue;
-                }
-                let mut swapped = bytes.to_vec();
-                swapped.swap(i, i + 1);
-                if let Ok(s_str) = core::str::from_utf8(&swapped) {
-                    if let Some(wid) = lexicon.exact_word_id(s_str) {
-                        let entry = &lexicon.words[wid as usize];
-                        let boost = lexicon.bigram_boost(prev_word_lower, &entry.canonical);
-                        let score = literal_spatial - 0.55 + entry.log_freq * 0.65 + boost;
-                        let formatted = Self::apply_casing(&entry.display, initial_shifted, all_caps);
-                        Self::upsert_candidate(&mut scored, formatted, score, true);
+            // Transpositions (only when raw_lower isn't already a valid dictionary word)
+            if !raw_is_in_dict {
+                for i in 0..(bytes.len() - 1) {
+                    if bytes[i] == bytes[i + 1] {
+                        continue;
+                    }
+                    let mut swapped = bytes.to_vec();
+                    swapped.swap(i, i + 1);
+                    if let Ok(s_str) = core::str::from_utf8(&swapped) {
+                        if let Some(wid) = lexicon.exact_word_id(s_str) {
+                            let entry = &lexicon.words[wid as usize];
+                            let boost = lexicon.bigram_boost(prev_word_lower, &entry.canonical);
+                            let score = literal_spatial - 0.55 + entry.log_freq * 0.65 + boost;
+                            let formatted = Self::apply_casing(&entry.display, initial_shifted, all_caps);
+                            Self::upsert_candidate(&mut scored, formatted, score, true);
+                        }
                     }
                 }
             }
 
             // Single accidentally doubled/extra character (`thhe` -> `the`, `helllo` -> `hello`)
-            if bytes.len() >= 3 {
+            // Never delete a letter from an already-valid dictionary word (e.g. `fill` must never become `I'll`!)
+            if !raw_is_in_dict && bytes.len() >= 3 {
                 for i in 0..bytes.len() {
                     let mut shorter = Vec::with_capacity(bytes.len() - 1);
                     shorter.extend_from_slice(&bytes[..i]);
