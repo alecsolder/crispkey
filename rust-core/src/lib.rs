@@ -300,6 +300,19 @@ mod tests {
         let (ax, ay) = vp.engine.layout.key_center_for_char('a').unwrap();
         vp.tap_xy(ax, ay, 0.01, true, 120);
         assert_eq!(vp.text(), "crisp. @");
+
+        // Punctuation after a trailing space deletes the space and attaches to the word
+        let mut vp2 = VirtualProxy::new(true);
+        for ch in "hello ".chars() {
+            vp2.tap_char_offset(ch, 0.0, 0.0);
+        }
+        vp2.tap_char_offset('.', 0.0, 0.0);
+        assert_eq!(vp2.text(), "hello.");
+        for ch in " world ".chars() {
+            vp2.tap_char_offset(ch, 0.0, 0.0);
+        }
+        vp2.tap_char_offset('?', 0.0, 0.0);
+        assert_eq!(vp2.text(), "hello. world?");
     }
 
     #[test]

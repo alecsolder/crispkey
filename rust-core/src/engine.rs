@@ -956,6 +956,30 @@ impl CrispEngine {
                 return;
             }
 
+            // If a word was just committed with a trailing space (e.g. via suggestion chip or spacebar)
+            // and the user types attaching punctuation (`.`, `,`, `?`, `!`, `;`), delete the space
+            // so the punctuation snugs right up against the word (`"hello "` + `.` -> `"hello."`)!
+            if self.active_raw.is_empty()
+                && matches!(base_ch, '.' | ',' | '?' | '!' | ';')
+                && self.context_tail.ends_with(' ')
+                && self.context_tail.len() >= 2
+            {
+                let before_sp = self.context_tail[..self.context_tail.len() - 1]
+                    .chars()
+                    .last()
+                    .unwrap_or(' ');
+                if before_sp.is_ascii_alphanumeric() || matches!(before_sp, '"' | '\'' | ')' | ']') {
+                    self.context_tail.pop();
+                    self.context_tail.push(base_ch);
+                    res.delete_back = 1;
+                    res.insert.push(base_ch);
+                    self.last_autocorrect_undo = None;
+                    self.last_committed_word = None;
+                    self.populate_next_word_candidates();
+                    return;
+                }
+            }
+
             let ctx_mode = ContextGuard::classify(&self.context_tail, &self.active_raw);
             let allow_auto = ctx_mode == TypingContextMode::NormalProse
                 && !from_secondary
