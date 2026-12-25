@@ -69,7 +69,7 @@ final class KeyboardViewController: UIInputViewController {
     private var displayedToEngineSlot: [Int] = [0, 1, 2]
     private let diagLabel = UILabel()
     private let diagToggleButton = UIButton(type: .system)
-    private var diagnosticsEnabled = true
+    private var diagnosticsEnabled = false
     private var diagTotalTaps = 0
     private var diagGapTaps = 0
     private var diagRescuedCancels = 0
@@ -175,8 +175,12 @@ final class KeyboardViewController: UIInputViewController {
         } else if isLandscape {
             target = showNumberRowPref ? 202 : 174
         } else {
-            // Taller keys (~45.5pt) with generous touch targets
-            target = showNumberRowPref ? 306 : 262
+            // Exact iOS 27 portrait keyboard height:
+            // Pro Max (width >= 420pt): 256pt -> glass top 609pt, 4x45pt keys (661..874pt)
+            // Standard Pro (width < 420pt): 248pt -> 4x43pt keys
+            let isProMax = UIScreen.main.bounds.width >= 420
+            let base: CGFloat = isProMax ? 256 : 248
+            target = showNumberRowPref ? (base + 44) : base
         }
         heightConstraint?.constant = target
     }
@@ -234,7 +238,9 @@ final class KeyboardViewController: UIInputViewController {
     private func setupHierarchy(showNumberRow: Bool) {
         view.clipsToBounds = false
         view.isMultipleTouchEnabled = true
-        let totalHeight: CGFloat = showNumberRow ? 306 : 262
+        let isProMax = UIScreen.main.bounds.width >= 420
+        let baseH: CGFloat = isProMax ? 256 : 248
+        let totalHeight: CGFloat = showNumberRow ? (baseH + 44) : baseH
         let hc = view.heightAnchor.constraint(equalToConstant: totalHeight)
         hc.priority = UILayoutPriority(999)
         hc.isActive = true
@@ -290,6 +296,7 @@ final class KeyboardViewController: UIInputViewController {
         diagLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .medium)
         diagLabel.textAlignment = .center
         diagLabel.text = "Tap diagnostics ON · green=key · orange=gap"
+        diagLabel.isHidden = !diagnosticsEnabled
         diagLabel.isUserInteractionEnabled = false
         diagLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(diagLabel)
@@ -304,28 +311,29 @@ final class KeyboardViewController: UIInputViewController {
         setupPaletteDrawer()
 
         NSLayoutConstraint.activate([
-            candidateBar.topAnchor.constraint(equalTo: view.topAnchor, constant: 2),
+            // Sit up inside iOS 27's top glass band so suggestions align with Apple's native bar
+            candidateBar.topAnchor.constraint(equalTo: view.topAnchor, constant: -10),
             candidateBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
             candidateBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
-            candidateBar.heightAnchor.constraint(equalToConstant: 42),
+            candidateBar.heightAnchor.constraint(equalToConstant: 38),
 
-            diagToggleButton.topAnchor.constraint(equalTo: view.topAnchor, constant: 4),
+            diagToggleButton.topAnchor.constraint(equalTo: view.topAnchor, constant: -4),
             diagToggleButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4),
             diagToggleButton.widthAnchor.constraint(equalToConstant: 24),
             diagToggleButton.heightAnchor.constraint(equalToConstant: 24),
 
-            diagLabel.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: -6),
+            diagLabel.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: -2),
             diagLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
             diagLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
             diagLabel.heightAnchor.constraint(equalToConstant: 12),
 
             // Strictly inside view.bounds with ZERO gap above Row 1 and ZERO overflow past view.bottom
-            keyCanvas.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: 0),
+            keyCanvas.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: 2),
             keyCanvas.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             keyCanvas.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             keyCanvas.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: 0),
 
-            paletteDrawer.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: 0),
+            paletteDrawer.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: 2),
             paletteDrawer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             paletteDrawer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             paletteDrawer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: 0),
