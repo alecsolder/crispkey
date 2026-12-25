@@ -427,8 +427,15 @@ impl CrispEngine {
         self.active_taps.clear();
         self.candidates.clear();
         self.last_autocorrect_undo = None;
-        self.last_committed_word = None;
         self.just_swiped = None;
+        // Preserve `last_committed_word` if the text before cursor still ends with our current
+        // cycled word + delimiter, so `textDidChange` echoes never break repeated `↻` taps!
+        if let Some(ref last) = self.last_committed_word {
+            let expected_suffix = format!("{}{}", last.alternatives[last.current_idx], last.delim);
+            if !before_cursor.ends_with(&expected_suffix) {
+                self.last_committed_word = None;
+            }
+        }
         self.context_tail.clear();
 
         let tail_start = before_cursor
@@ -1019,6 +1026,27 @@ impl CrispEngine {
             self.prev2_word_lower = self.prev_word_lower.take();
             self.prev_word_lower = Some(next_low);
         }
+        // Save alternatives so tapping `↻` after a chip tap or mid-word `↻` keeps cycling!
+        let mut cycle_alts: Vec<String> = Vec::with_capacity(self.candidates.len() + 2);
+        cycle_alts.push(chosen.text.clone());
+        for c in &self.candidates {
+            if !cycle_alts.iter().any(|x| x == &c.text) {
+                cycle_alts.push(c.text.clone());
+            }
+        }
+        if !self.active_raw.is_empty() && !cycle_alts.iter().any(|x| x == &self.active_raw) {
+            cycle_alts.push(self.active_raw.clone());
+        }
+        self.last_committed_word = if cycle_alts.len() > 1 {
+            Some(LastCommittedWord {
+                alternatives: cycle_alts,
+                current_idx: 0,
+                delim: " ".to_string(),
+            })
+        } else {
+            None
+        };
+
         self.active_raw.clear();
         self.active_taps.clear();
         self.last_autocorrect_undo = None;
