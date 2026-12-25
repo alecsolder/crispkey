@@ -576,10 +576,22 @@ final class KeyboardViewController: UIInputViewController {
 
     private func setupLearnPromptBar() {
         learnPromptBar.isHidden = true
-        learnPromptBar.layer.cornerRadius = 10
+        learnPromptBar.layer.cornerRadius = 15
         learnPromptBar.layer.cornerCurve = .continuous
+        learnPromptBar.layer.borderWidth = 0.5
+        learnPromptBar.layer.shadowColor = UIColor.black.cgColor
+        learnPromptBar.layer.shadowOpacity = 0.22
+        learnPromptBar.layer.shadowRadius = 8
+        learnPromptBar.layer.shadowOffset = CGSize(width: 0, height: 2)
         learnPromptBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(learnPromptBar)
+
+        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+        blur.layer.cornerRadius = 15
+        blur.layer.cornerCurve = .continuous
+        blur.clipsToBounds = true
+        blur.translatesAutoresizingMaskIntoConstraints = false
+        learnPromptBar.addSubview(blur)
 
         let stack = UIStackView()
         stack.axis = .horizontal
@@ -588,47 +600,68 @@ final class KeyboardViewController: UIInputViewController {
         stack.translatesAutoresizingMaskIntoConstraints = false
         learnPromptBar.addSubview(stack)
 
-        learnPromptLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
-        learnPromptLabel.lineBreakMode = .byTruncatingMiddle
+        let iconView = UIImageView(
+            image: UIImage(
+                systemName: "text.badge.plus",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+            )
+        )
+        iconView.tintColor = .systemBlue
+        iconView.setContentHuggingPriority(.required, for: .horizontal)
+        iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        stack.addArrangedSubview(iconView)
+
+        learnPromptLabel.lineBreakMode = .byTruncatingTail
         learnPromptLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        learnPromptLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         stack.addArrangedSubview(learnPromptLabel)
 
-        let addBtn = UIButton(type: .system)
-        addBtn.setTitle("Add", for: .normal)
-        addBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
-        addBtn.setTitleColor(.white, for: .normal)
-        addBtn.backgroundColor = .systemGreen
-        addBtn.layer.cornerRadius = 7
-        addBtn.contentEdgeInsets = UIEdgeInsets(top: 3, left: 9, bottom: 3, right: 9)
-        addBtn.addAction(UIAction { [weak self] _ in self?.confirmLearnPendingWord() }, for: .touchUpInside)
+        var addCfg = UIButton.Configuration.filled()
+        addCfg.title = "Add"
+        addCfg.cornerStyle = .capsule
+        addCfg.baseBackgroundColor = UIColor.systemBlue
+        addCfg.baseForegroundColor = .white
+        addCfg.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 11, bottom: 3, trailing: 11)
+        addCfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var out = incoming
+            out.font = .systemFont(ofSize: 12.5, weight: .semibold)
+            return out
+        }
+        let addBtn = UIButton(configuration: addCfg, primaryAction: UIAction { [weak self] _ in
+            self?.confirmLearnPendingWord()
+        })
+        addBtn.setContentHuggingPriority(.required, for: .horizontal)
+        addBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         stack.addArrangedSubview(addBtn)
 
-        let neverBtn = UIButton(type: .system)
-        neverBtn.setTitle("Never", for: .normal)
-        neverBtn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
-        neverBtn.setTitleColor(.secondaryLabel, for: .normal)
-        neverBtn.backgroundColor = UIColor.secondarySystemFill
-        neverBtn.layer.cornerRadius = 7
-        neverBtn.contentEdgeInsets = UIEdgeInsets(top: 3, left: 7, bottom: 3, right: 7)
-        neverBtn.addAction(UIAction { [weak self] _ in self?.neverAskPendingWord() }, for: .touchUpInside)
-        stack.addArrangedSubview(neverBtn)
-
-        let closeBtn = UIButton(type: .system)
-        closeBtn.setTitle("✕", for: .normal)
-        closeBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
-        closeBtn.contentEdgeInsets = UIEdgeInsets(top: 2, left: 5, bottom: 2, right: 5)
-        closeBtn.addAction(UIAction { [weak self] _ in self?.hideLearnPromptBar() }, for: .touchUpInside)
+        var closeCfg = UIButton.Configuration.plain()
+        closeCfg.image = UIImage(
+            systemName: "xmark",
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: 10.5, weight: .bold)
+        )
+        closeCfg.baseForegroundColor = UIColor.secondaryLabel
+        closeCfg.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)
+        let closeBtn = UIButton(configuration: closeCfg, primaryAction: UIAction { [weak self] _ in
+            self?.hideLearnPromptBar()
+        })
+        closeBtn.setContentHuggingPriority(.required, for: .horizontal)
+        closeBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
         stack.addArrangedSubview(closeBtn)
 
         NSLayoutConstraint.activate([
             learnPromptBar.topAnchor.constraint(equalTo: view.topAnchor, constant: 1),
-            learnPromptBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
-            learnPromptBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
+            learnPromptBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+            learnPromptBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
             learnPromptBar.heightAnchor.constraint(equalToConstant: 30),
+
+            blur.topAnchor.constraint(equalTo: learnPromptBar.topAnchor),
+            blur.bottomAnchor.constraint(equalTo: learnPromptBar.bottomAnchor),
+            blur.leadingAnchor.constraint(equalTo: learnPromptBar.leadingAnchor),
+            blur.trailingAnchor.constraint(equalTo: learnPromptBar.trailingAnchor),
 
             stack.topAnchor.constraint(equalTo: learnPromptBar.topAnchor, constant: 2),
             stack.bottomAnchor.constraint(equalTo: learnPromptBar.bottomAnchor, constant: -2),
-            stack.leadingAnchor.constraint(equalTo: learnPromptBar.leadingAnchor, constant: 8),
+            stack.leadingAnchor.constraint(equalTo: learnPromptBar.leadingAnchor, constant: 10),
             stack.trailingAnchor.constraint(equalTo: learnPromptBar.trailingAnchor, constant: -6),
         ])
     }
@@ -648,11 +681,35 @@ final class KeyboardViewController: UIInputViewController {
         pendingLearnWord = word
         let isLight = resolvedTheme() == .light
         learnPromptBar.backgroundColor = isLight
-            ? UIColor(white: 0.95, alpha: 0.98)
-            : UIColor(white: 0.16, alpha: 0.98)
-        learnPromptLabel.textColor = isLight ? .black : .white
-        learnPromptLabel.text = "Add “\(word)” to dict?"
+            ? UIColor(white: 1.0, alpha: 0.72)
+            : UIColor(white: 0.14, alpha: 0.78)
+        learnPromptBar.layer.borderColor = isLight
+            ? UIColor(white: 0.0, alpha: 0.08).cgColor
+            : UIColor(white: 1.0, alpha: 0.14).cgColor
+
+        let attr = NSMutableAttributedString(
+            string: "Add ",
+            attributes: [
+                .font: UIFont.systemFont(ofSize: 13, weight: .regular),
+                .foregroundColor: isLight ? UIColor(white: 0, alpha: 0.55) : UIColor(white: 1, alpha: 0.62),
+            ]
+        )
+        attr.append(NSAttributedString(
+            string: "“\(word)”",
+            attributes: [
+                .font: UIFont.systemFont(ofSize: 13.5, weight: .semibold),
+                .foregroundColor: isLight ? UIColor.black : UIColor.white,
+            ]
+        ))
+        learnPromptLabel.attributedText = attr
+        diagToggleButton.isHidden = true
+        learnPromptBar.alpha = 0
+        learnPromptBar.transform = CGAffineTransform(scaleX: 0.96, y: 0.96)
         learnPromptBar.isHidden = false
+        UIView.animate(withDuration: 0.16, delay: 0, options: [.curveEaseOut]) {
+            self.learnPromptBar.alpha = 1
+            self.learnPromptBar.transform = .identity
+        }
     }
 
     private func confirmLearnPendingWord() {
@@ -679,6 +736,7 @@ final class KeyboardViewController: UIInputViewController {
     private func hideLearnPromptBar() {
         pendingLearnWord = nil
         learnPromptBar.isHidden = true
+        diagToggleButton.isHidden = false
     }
 
     // MARK: - Tinder-Style Dictionary Review Deck (Symbols Mode `📖`)
