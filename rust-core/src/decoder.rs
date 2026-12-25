@@ -176,20 +176,20 @@ impl Decoder {
             let boost = lexicon.bigram_boost(prev_word_lower, &entry.canonical)
                 + personal_lm.personal_boost(prev_word_lower, &entry.canonical);
             // User-learned words get an unbeatable bonus so we never "correct" them away.
-            // Common words (top ~1,000, log_freq > -2.35) stay locked; rare words like `foe` / `cokes` / `unto`
-            // can still yield to a much higher-frequency adjacent neighbor (`for`, `comes`, `into`).
-            let is_common = entry.log_freq > -2.35;
+            // Everyday words (top ~8,000, log_freq > -3.10) stay locked when tapped cleanly (so `font` never becomes `don't`);
+            // genuinely obscure/archaic words below -3.10 can still yield to a much higher-frequency adjacent neighbor.
+            let is_common = entry.log_freq > -3.10;
             let user_bonus = if entry.is_user_word {
                 12.0
             } else if is_common {
                 0.85
             } else {
-                0.15
+                0.35
             };
             let total = literal_spatial + entry.log_freq * 0.65 + boost + user_bonus;
             let formatted = Self::apply_casing(&entry.display, initial_shifted, all_caps);
             scored.push((formatted, total, entry.display != raw_typed));
-            if (is_common && avg_literal_spatial > -0.80) || entry.is_user_word {
+            if (is_common && avg_literal_spatial > -0.95) || entry.is_user_word {
                 raw_is_known_clean = true;
             }
         }
