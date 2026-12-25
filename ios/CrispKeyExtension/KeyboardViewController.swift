@@ -66,6 +66,7 @@ final class KeyboardViewController: UIInputViewController {
     private let candidateBar = UIStackView()
     private var candidateButtons: [UIButton] = []
     private var candidateDividers: [UIView] = []
+    private var displayedToEngineSlot: [Int] = [0, 1, 2]
     private let diagLabel = UILabel()
     private let diagToggleButton = UIButton(type: .system)
     private var diagnosticsEnabled = true
@@ -254,7 +255,9 @@ final class KeyboardViewController: UIInputViewController {
             let btn = UIButton(type: .system)
             btn.tag = idx
             btn.titleLabel?.font = .systemFont(ofSize: 17, weight: .regular)
-            btn.layer.cornerRadius = 8
+            btn.titleLabel?.lineBreakMode = .byTruncatingTail
+            btn.layer.cornerRadius = 10
+            btn.layer.cornerCurve = .continuous
             btn.addTarget(self, action: #selector(onCandidateTapped(_:)), for: .touchUpInside)
             candidateButtons.append(btn)
             chipsStack.addArrangedSubview(btn)
@@ -268,20 +271,21 @@ final class KeyboardViewController: UIInputViewController {
                     div.trailingAnchor.constraint(equalTo: btn.trailingAnchor),
                     div.centerYAnchor.constraint(equalTo: btn.centerYAnchor),
                     div.widthAnchor.constraint(equalToConstant: 0.5),
-                    div.heightAnchor.constraint(equalToConstant: 20),
+                    div.heightAnchor.constraint(equalToConstant: 22),
                 ])
                 candidateDividers.append(div)
             }
         }
         candidateBar.addArrangedSubview(chipsStack)
 
+        // Float diagnostics toggle in the top-right corner outside candidateBar so the 3 columns stay 100% centered
         diagToggleButton.setImage(
-            UIImage(systemName: "scope", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .medium)),
+            UIImage(systemName: "scope", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .medium)),
             for: .normal
         )
-        diagToggleButton.widthAnchor.constraint(equalToConstant: 26).isActive = true
+        diagToggleButton.translatesAutoresizingMaskIntoConstraints = false
         diagToggleButton.addTarget(self, action: #selector(toggleDiagnostics), for: .touchUpInside)
-        candidateBar.addArrangedSubview(diagToggleButton)
+        view.addSubview(diagToggleButton)
 
         diagLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .medium)
         diagLabel.textAlignment = .center
@@ -300,15 +304,20 @@ final class KeyboardViewController: UIInputViewController {
         setupPaletteDrawer()
 
         NSLayoutConstraint.activate([
-            candidateBar.topAnchor.constraint(equalTo: view.topAnchor, constant: 0),
+            candidateBar.topAnchor.constraint(equalTo: view.topAnchor, constant: 2),
             candidateBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
-            candidateBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4),
-            candidateBar.heightAnchor.constraint(equalToConstant: 36),
+            candidateBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
+            candidateBar.heightAnchor.constraint(equalToConstant: 42),
 
-            diagLabel.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: -4),
+            diagToggleButton.topAnchor.constraint(equalTo: view.topAnchor, constant: 4),
+            diagToggleButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4),
+            diagToggleButton.widthAnchor.constraint(equalToConstant: 24),
+            diagToggleButton.heightAnchor.constraint(equalToConstant: 24),
+
+            diagLabel.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: -6),
             diagLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
             diagLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
-            diagLabel.heightAnchor.constraint(equalToConstant: 13),
+            diagLabel.heightAnchor.constraint(equalToConstant: 12),
 
             // Strictly inside view.bounds with ZERO gap above Row 1 and ZERO overflow past view.bottom
             keyCanvas.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: 0),
@@ -322,6 +331,7 @@ final class KeyboardViewController: UIInputViewController {
             paletteDrawer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: 0),
         ])
         view.bringSubviewToFront(diagLabel)
+        view.bringSubviewToFront(diagToggleButton)
     }
 
     private func setupQuickToolsBar() {
@@ -614,16 +624,19 @@ final class KeyboardViewController: UIInputViewController {
         let divColor = (theme == .light)
             ? UIColor(white: 0.0, alpha: 0.14)
             : UIColor(white: 1.0, alpha: 0.15)
+        let candColor = (theme == .light)
+            ? UIColor(white: 0.0, alpha: 0.78)
+            : UIColor(white: 1.0, alpha: 0.82)
         for btn in candidateButtons {
-            btn.setTitleColor(textCol, for: .normal)
+            btn.setTitleColor(candColor, for: .normal)
         }
         for div in candidateDividers {
             div.backgroundColor = divColor
         }
-        diagLabel.textColor = textCol.withAlphaComponent(0.65)
+        diagLabel.textColor = textCol.withAlphaComponent(0.55)
         diagToggleButton.tintColor = diagnosticsEnabled
-            ? .systemGreen
-            : textCol.withAlphaComponent(0.35)
+            ? UIColor.systemGreen.withAlphaComponent(0.65)
+            : textCol.withAlphaComponent(0.22)
     }
 
     @objc private func toggleDiagnostics() {
@@ -682,22 +695,85 @@ final class KeyboardViewController: UIInputViewController {
             reloadLayoutFromRust()
         }
         lastEngineActiveWord = payload.active_word
-        updateCandidateBar(candidates: payload.candidates, autoIndex: payload.auto_index)
+        updateCandidateBar(candidates: payload.candidates, autoIndex: payload.auto_index, activeWord: payload.active_word)
     }
 
-    private func updateCandidateBar(candidates: [String], autoIndex: Int) {
+    private func updateCandidateBar(candidates: [String], autoIndex: Int, activeWord: String = "") {
         let theme = resolvedTheme()
         let isLight = (theme == .light)
+        let normalColor = isLight ? UIColor(white: 0.0, alpha: 0.78) : UIColor(white: 1.0, alpha: 0.82)
+        let activeColor = isLight ? UIColor.black : UIColor.white
+
+        // Apple layout:
+        // - While typing a word: [ “literal” | #1 best / autocorrect (center) | #2 alt ]
+        // - Pre-tap predictions: [ #2 | #1 most likely (center) | #3 ]
+        var displayTitles: [String?] = [nil, nil, nil]
+        var engineMap: [Int] = [-1, -1, -1]
+        var highlightDisplayIdx = -1
+
+        if !candidates.isEmpty {
+            if !activeWord.isEmpty {
+                let litIdx = candidates.firstIndex { $0.caseInsensitiveCompare(activeWord) == .orderedSame }
+                var others: [Int] = []
+                for i in 0..<candidates.count where i != litIdx {
+                    others.append(i)
+                }
+                if let li = litIdx {
+                    displayTitles[0] = "“\(candidates[li])”"
+                    engineMap[0] = li
+                    if let c1 = others.first {
+                        displayTitles[1] = candidates[c1]
+                        engineMap[1] = c1
+                        if autoIndex == c1 { highlightDisplayIdx = 1 }
+                    }
+                    if others.count >= 2 {
+                        displayTitles[2] = candidates[others[1]]
+                        engineMap[2] = others[1]
+                        if autoIndex == others[1] { highlightDisplayIdx = 2 }
+                    }
+                } else {
+                    // Put #1 best in center, #2 on left, #3 on right
+                    displayTitles[1] = candidates[0]
+                    engineMap[1] = 0
+                    if autoIndex == 0 { highlightDisplayIdx = 1 }
+                    if candidates.count >= 2 {
+                        displayTitles[0] = candidates[1]
+                        engineMap[0] = 1
+                        if autoIndex == 1 { highlightDisplayIdx = 0 }
+                    }
+                    if candidates.count >= 3 {
+                        displayTitles[2] = candidates[2]
+                        engineMap[2] = 2
+                        if autoIndex == 2 { highlightDisplayIdx = 2 }
+                    }
+                }
+            } else {
+                // Pre-tap next-word predictions: #1 most likely in CENTER, #2 left, #3 right
+                displayTitles[1] = candidates[0]
+                engineMap[1] = 0
+                if candidates.count >= 2 {
+                    displayTitles[0] = candidates[1]
+                    engineMap[0] = 1
+                }
+                if candidates.count >= 3 {
+                    displayTitles[2] = candidates[2]
+                    engineMap[2] = 2
+                }
+            }
+        }
+        displayedToEngineSlot = engineMap
+
         UIView.performWithoutAnimation {
             for i in 0..<3 {
                 let btn = candidateButtons[i]
-                if i < candidates.count {
-                    btn.setTitle(candidates[i], for: .normal)
+                if let title = displayTitles[i] {
+                    btn.setTitle(title, for: .normal)
                     btn.isEnabled = true
-                    let isPrimaryAuto = (i == autoIndex)
-                    btn.titleLabel?.font = .systemFont(ofSize: 15, weight: isPrimaryAuto ? .semibold : .regular)
+                    let isPrimaryAuto = (i == highlightDisplayIdx)
+                    btn.titleLabel?.font = .systemFont(ofSize: 17, weight: .regular)
+                    btn.setTitleColor(isPrimaryAuto ? activeColor : normalColor, for: .normal)
                     btn.backgroundColor = isPrimaryAuto
-                        ? (isLight ? UIColor(white: 1.0, alpha: 0.85) : UIColor(white: 1.0, alpha: 0.18))
+                        ? (isLight ? UIColor(white: 1.0, alpha: 0.72) : UIColor(white: 1.0, alpha: 0.14))
                         : .clear
                 } else {
                     btn.setTitle("", for: .normal)
@@ -710,11 +786,15 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     @objc private func onCandidateTapped(_ sender: UIButton) {
+        let displayIdx = sender.tag
+        guard displayIdx >= 0, displayIdx < displayedToEngineSlot.count else { return }
+        let engineSlot = displayedToEngineSlot[displayIdx]
+        guard engineSlot >= 0 else { return }
         if hapticsEnabled {
             selectionHaptic.selectionChanged()
             selectionHaptic.prepare()
         }
-        if let payload = engine.acceptCandidate(slot: sender.tag) {
+        if let payload = engine.acceptCandidate(slot: engineSlot) {
             applyAction(payload)
         }
     }
