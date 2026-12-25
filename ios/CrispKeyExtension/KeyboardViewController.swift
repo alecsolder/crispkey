@@ -1356,7 +1356,8 @@ final class KeyboardViewController: UIInputViewController {
     private func reloadLayoutFromRust() {
         guard let snap = engine.exportLayout() else { return }
         self.currentLayout = snap
-        keyCanvas.renderLayout(snap, showGlobe: self.needsInputModeSwitchKey)
+        let rkt = textDocumentProxy.returnKeyType ?? .default
+        keyCanvas.renderLayout(snap, showGlobe: self.needsInputModeSwitchKey, returnKeyType: rkt)
     }
 
     private func applyAction(_ payload: CrispActionPayload) {
@@ -1373,7 +1374,13 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         if !payload.insert.isEmpty {
-            textDocumentProxy.insertText(payload.insert)
+            if payload.insert.count > 1 && payload.insert.hasSuffix("\n") {
+                let prefix = String(payload.insert.dropLast())
+                textDocumentProxy.insertText(prefix)
+                textDocumentProxy.insertText("\n")
+            } else {
+                textDocumentProxy.insertText(payload.insert)
+            }
         }
         if payload.cursor_delta != 0 {
             textDocumentProxy.adjustTextPosition(byCharacterOffset: payload.cursor_delta)
@@ -1774,6 +1781,7 @@ final class MultiThumbCanvasView: UIView {
 
     private var layoutSnapshot: CrispLayoutSnapshot?
     private var showGlobe = true
+    private var returnKeyType: UIReturnKeyType = .default
     private var theme: CrispTheme = .dark
     private var keyLayers: [CALayer] = []
     private let popupLayer = CATextLayer()
@@ -1814,7 +1822,7 @@ final class MultiThumbCanvasView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         if let snap = layoutSnapshot {
-            renderLayout(snap, showGlobe: showGlobe)
+            renderLayout(snap, showGlobe: showGlobe, returnKeyType: returnKeyType)
         }
     }
 
@@ -1824,13 +1832,14 @@ final class MultiThumbCanvasView: UIView {
             ? UIColor.systemOrange.withAlphaComponent(0.9).cgColor
             : UIColor.systemCyan.withAlphaComponent(0.85).cgColor
         if let snap = layoutSnapshot {
-            renderLayout(snap, showGlobe: showGlobe)
+            renderLayout(snap, showGlobe: showGlobe, returnKeyType: returnKeyType)
         }
     }
 
-    func renderLayout(_ snap: CrispLayoutSnapshot, showGlobe: Bool) {
+    func renderLayout(_ snap: CrispLayoutSnapshot, showGlobe: Bool, returnKeyType: UIReturnKeyType = .default) {
         self.layoutSnapshot = snap
         self.showGlobe = showGlobe
+        self.returnKeyType = returnKeyType
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
@@ -1937,8 +1946,11 @@ final class MultiThumbCanvasView: UIView {
                 frame = CGRect(x: key.x * W, y: key.y * H, width: key.w * W, height: key.h * H)
             }
             let isShiftActive = key.kind == "shift" && (snap.shift == "shift" || snap.shift == "caps")
+            let isReturnAction = key.kind == "return" && isAccentReturnKey(returnKeyType)
             let fill: CGColor
-            if isShiftActive {
+            if isReturnAction {
+                fill = UIColor.systemBlue.cgColor
+            } else if isShiftActive {
                 fill = (theme == .light) ? alphaFill : ((theme == .cyber || theme == .oled) ? accentFill : alphaFill)
             } else if key.kind == "char" || key.kind == "space" {
                 fill = alphaFill
@@ -1947,9 +1959,14 @@ final class MultiThumbCanvasView: UIView {
             }
 
             let bg = makeKeycapLayer(frame: frame, fill: fill)
-            let glyphColor = (isShiftActive && (theme == .cyber || theme == .oled))
-                ? UIColor.black
-                : UIColor(cgColor: textColor)
+            let glyphColor: UIColor
+            if isReturnAction {
+                glyphColor = .white
+            } else if isShiftActive && (theme == .cyber || theme == .oled) {
+                glyphColor = .black
+            } else {
+                glyphColor = UIColor(cgColor: textColor)
+            }
 
             if let symName = sfSymbolName(for: key, shiftMode: snap.shift),
                let img = renderedSymbolImage(named: symName, pointSize: key.kind == "return" ? 19 : 20, color: glyphColor)
@@ -2108,9 +2125,32 @@ final class MultiThumbCanvasView: UIView {
         case "globe":
             return "globe"
         case "return":
-            return "return"
+            return returnKeyTitle(returnKeyType) == nil ? "return" : nil
         default:
             return nil
+        }
+    }
+
+    private func isAccentReturnKey(_ type: UIReturnKeyType) -> Bool {
+        switch type {
+        case .search, .go, .google, .yahoo, .send, .done, .join, .route, .continue:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func returnKeyTitle(_ type: UIReturnKeyType) -> String? {
+        switch type {
+        case .search, .google, .yahoo: return "search"
+        case .go: return "go"
+        case .send: return "send"
+        case .done: return "done"
+        case .next: return "next"
+        case .join: return "join"
+        case .route: return "route"
+        case .continue: return "continue"
+        default: return nil
         }
     }
 
@@ -2137,7 +2177,7 @@ final class MultiThumbCanvasView: UIView {
         case "symbols": return (layoutSnapshot?.symbols_mode ?? false) ? "ABC" : "123"
         case "globe": return "🌐"
         case "space": return "CrispKey"
-        case "return": return ""
+        case "return": return returnKeyTitle(returnKeyType) ?? ""
         default: return key.label
         }
     }
