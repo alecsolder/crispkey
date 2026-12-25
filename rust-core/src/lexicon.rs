@@ -356,6 +356,63 @@ impl Lexicon {
         self.nodes[curr].word_id = word_id;
     }
 
+    /// Removes a word from the trie and swipe buckets so it is never matched or suggested again.
+    pub fn remove_word(&mut self, raw_alpha: &str) {
+        let mut clean = String::with_capacity(raw_alpha.len());
+        for ch in raw_alpha.chars() {
+            if ch.is_ascii_alphabetic() {
+                clean.push(ch.to_ascii_lowercase());
+            }
+        }
+        if clean.is_empty() {
+            return;
+        }
+        let Some(node_idx) = self.walk_prefix(&clean) else {
+            return;
+        };
+        let wid = self.nodes[node_idx].word_id;
+        if wid == NO_WORD {
+            return;
+        }
+        self.nodes[node_idx].word_id = NO_WORD;
+        if let Some(entry) = self.words.get_mut(wid as usize) {
+            entry.log_freq = f32::NEG_INFINITY;
+            entry.is_user_word = false;
+        }
+        let bytes = clean.as_bytes();
+        if bytes.len() >= 2 {
+            let b_idx = ((bytes[0] - b'a') as usize) * 26 + ((bytes[bytes.len() - 1] - b'a') as usize);
+            if let Some(bucket) = self.swipe_buckets.get_mut(b_idx) {
+                bucket.retain(|&id| id != wid);
+            }
+        }
+        let mut curr = 0usize;
+        if self.nodes[curr].best_completion_id == wid {
+            self.nodes[curr].best_completion_id = NO_WORD;
+        }
+        for &b in bytes {
+            let next = self.child_at(curr, (b - b'a') as usize);
+            if next == 0 {
+                break;
+            }
+            curr = next;
+            if self.nodes[curr].best_completion_id == wid {
+                self.nodes[curr].best_completion_id = NO_WORD;
+            }
+        }
+    }
+
+    /// Returns a slice of active dictionary display words (starting at `offset`, up to `limit`).
+    pub fn active_words_slice(&self, offset: usize, limit: usize) -> Vec<&str> {
+        self.words
+            .iter()
+            .filter(|w| w.log_freq.is_finite())
+            .skip(offset)
+            .take(limit)
+            .map(|w| w.display.as_str())
+            .collect()
+    }
+
     pub fn set_snippet(&mut self, trigger: &str, expansion: &str) {
         let t = trigger.trim();
         if t.is_empty() {

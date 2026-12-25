@@ -421,6 +421,31 @@ impl CrispEngine {
         }
     }
 
+    pub fn remove_word(&mut self, word: &str) {
+        let trimmed = word.trim();
+        if !trimmed.is_empty() {
+            self.lexicon.remove_word(trimmed);
+            self.recompute_candidates();
+        }
+    }
+
+    pub fn export_dict_words_json(&mut self, offset: usize, limit: usize) -> &str {
+        let words = self.lexicon.active_words_slice(offset, limit);
+        let mut s = String::with_capacity(words.len() * 12 + 4);
+        s.push('[');
+        for (i, w) in words.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push('"');
+            Self::push_json_escaped_str(&mut s, w);
+            s.push('"');
+        }
+        s.push(']');
+        self.last_json_response = s;
+        &self.last_json_response
+    }
+
     /// Syncs cursor context from iOS `UITextDocumentProxy.documentContextBeforeInput`.
     pub fn sync_context(&mut self, before_cursor: &str) {
         self.active_raw.clear();
@@ -679,7 +704,7 @@ impl CrispEngine {
                 }
 
                 // 2. 1-tap Undo if we JUST autocorrected on Space/punctuation!
-                if let Some((orig_raw, committed_with_delim, auto_shifted)) = self.last_autocorrect_undo.take() {
+                if let Some((orig_raw, committed_with_delim, _auto_shifted)) = self.last_autocorrect_undo.take() {
                     let del_chars = committed_with_delim.chars().count();
                     for _ in 0..del_chars {
                         self.context_tail.pop();
@@ -688,12 +713,6 @@ impl CrispEngine {
                     res.delete_back = del_chars;
                     res.insert = format!("{}{}", orig_raw, delim);
                     self.context_tail.push_str(&res.insert);
-                    let learned_display = if auto_shifted && !orig_raw.chars().skip(1).any(|c| c.is_ascii_uppercase()) {
-                        orig_raw.to_ascii_lowercase()
-                    } else {
-                        orig_raw.clone()
-                    };
-                    self.lexicon.insert_word(&orig_raw, &learned_display, 1.2, true);
                     self.prev_word_lower = Some(orig_raw.to_ascii_lowercase());
                     return self.write_action_json(res);
                 }
@@ -1011,9 +1030,7 @@ impl CrispEngine {
         res.insert = format!("{} ", chosen.text);
         self.context_tail.push_str(&res.insert);
 
-        if chosen.is_literal {
-            self.lexicon.insert_word(&chosen.text, &chosen.text, 1.2, true);
-        }
+        // Do not auto-learn unknown words on tap; users explicitly add words via long-press confirmation.
         self.personal_lm.record_transition(self.prev_word_lower.as_deref(), &chosen.text);
 
         let next_low = chosen

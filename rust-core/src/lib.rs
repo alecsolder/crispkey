@@ -243,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn test_one_tap_backspace_undo_autocorrect_and_learns() {
+    fn test_one_tap_backspace_undo_autocorrect_and_explicit_learn_remove() {
         let mut vp = VirtualProxy::new(false);
         for ch in "teh ".chars() {
             vp.tap_char_offset(ch, 0.0, 0.0);
@@ -251,10 +251,23 @@ mod tests {
         assert_eq!(vp.text(), "the ");
         vp.tap_backspace();
         assert_eq!(vp.text(), "teh ");
+        // Undoing should NOT auto-learn "teh": typing it again still autocorrects to "the ".
         for ch in "teh ".chars() {
             vp.tap_char_offset(ch, 0.0, 0.0);
         }
-        assert_eq!(vp.text(), "teh teh ");
+        assert_eq!(vp.text(), "teh the ");
+        // Explicitly learning "teh" keeps it literal.
+        vp.engine.learn_word("teh");
+        for ch in "teh ".chars() {
+            vp.tap_char_offset(ch, 0.0, 0.0);
+        }
+        assert_eq!(vp.text(), "teh the teh ");
+        // Removing "teh" restores autocorrect back to "the ".
+        vp.engine.remove_word("teh");
+        for ch in "teh ".chars() {
+            vp.tap_char_offset(ch, 0.0, 0.0);
+        }
+        assert_eq!(vp.text(), "teh the teh the ");
     }
 
     #[test]

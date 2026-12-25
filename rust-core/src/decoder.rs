@@ -268,7 +268,7 @@ impl Decoder {
             if taps.len() >= 2 && node.best_completion_id != NO_WORD && node.best_completion_id != node.word_id {
                 let entry = &lexicon.words[node.best_completion_id as usize];
                 let extra_len = entry.canonical.len().saturating_sub(taps.len());
-                if (1..=5).contains(&extra_len) {
+                if entry.log_freq.is_finite() && (1..=5).contains(&extra_len) {
                     let boost = lexicon.bigram_boost(prev_word_lower, &entry.canonical)
                         + personal_lm.personal_boost(prev_word_lower, &entry.canonical);
                     let comp_score = st.spatial_log_p + entry.log_freq * 0.60 + boost - 1.35 * (extra_len as f32);

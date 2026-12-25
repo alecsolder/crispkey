@@ -135,6 +135,36 @@ pub unsafe extern "C" fn crisp_engine_learn_word(
 }
 
 /// # Safety
+/// `engine` must be valid, and `(utf8_ptr, utf8_len)` must be valid UTF-8 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn crisp_engine_remove_word(
+    engine: *mut CrispEngine,
+    utf8_ptr: *const u8,
+    utf8_len: usize,
+) {
+    let Some(eng) = engine.as_mut() else { return };
+    if utf8_ptr.is_null() || utf8_len == 0 {
+        return;
+    }
+    let slice = core::slice::from_raw_parts(utf8_ptr, utf8_len);
+    if let Ok(s) = core::str::from_utf8(slice) {
+        eng.remove_word(s);
+    }
+}
+
+/// # Safety
+/// `engine` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn crisp_engine_export_dict_words(
+    engine: *mut CrispEngine,
+    offset: u32,
+    limit: u32,
+) -> usize {
+    let Some(eng) = engine.as_mut() else { return 0 };
+    eng.export_dict_words_json(offset as usize, limit as usize).len()
+}
+
+/// # Safety
 /// `engine` must be valid.
 #[no_mangle]
 pub unsafe extern "C" fn crisp_engine_on_tap(

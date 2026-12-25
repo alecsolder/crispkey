@@ -90,12 +90,34 @@ final class KeyboardViewController: UIInputViewController {
     private var missHaptic = UIImpactFeedbackGenerator(style: .heavy)
     private var rigidHaptic = UIImpactFeedbackGenerator(style: .rigid)
     private var selectionHaptic = UISelectionFeedbackGenerator()
+    private var lastHapticUptime: TimeInterval = 0
     private var hapticsEnabled = true
     private var clickSoundEnabled = true
     private var showNumberRowPref = true
     private var swipeEnabled = true
     private var activeTheme: CrispTheme = .auto
     private var lastSelfMutationUptime: TimeInterval = 0
+
+    // Explicit Dictionary Management (long-press learn + Tinder-swipe review deck)
+    private var userLearnedWords: [String] = []
+    private var blockedWords: Set<String> = []
+    private var neverAskWords: Set<String> = []
+    private var pendingLearnWord: String?
+    private let learnPromptBar = UIView()
+    private let learnPromptLabel = UILabel()
+    private let dictReviewDrawer = UIView()
+    private let dictScopeButton = UIButton(type: .system)
+    private let dictCountLabel = UILabel()
+    private let dictCardView = UIView()
+    private let dictCardWordLabel = UILabel()
+    private let dictCardBadgeLabel = UILabel()
+    private let dictCardStampLabel = UILabel()
+    private let dictEmptyLabel = UILabel()
+    private var dictDeckWords: [String] = []
+    private var dictDeckIndex: Int = 0
+    private var dictShowAllMode: Bool = false
+    private var dictFetchOffset: Int = 0
+    private var dictPrefsLoaded: Bool = false
 
     override func loadView() {
         self.inputView = ClickableInputView(frame: .zero, inputViewStyle: .keyboard)
@@ -111,8 +133,29 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         syncUserPreferences()
+        loadDictionaryPrefs()
         reloadLayoutFromRust()
-        tapHaptic.prepare()
+        refreshHapticGenerators()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onHostDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onHostDidBecomeActive),
+            name: Notification.Name("NSExtensionHostDidBecomeActive"),
+            object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func onHostDidBecomeActive() {
+        refreshHapticGenerators()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -143,6 +186,67 @@ final class KeyboardViewController: UIInputViewController {
         missHaptic.prepare()
         rigidHaptic.prepare()
         selectionHaptic.prepare()
+        lastHapticUptime = ProcessInfo.processInfo.systemUptime
+    }
+
+    private func ensureHapticsWarm() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastHapticUptime > 12.0 {
+            refreshHapticGenerators()
+        } else {
+            lastHapticUptime = now
+        }
+    }
+
+    private func fireTapHaptic(intensity: CGFloat = 0.65) {
+        guard hapticsEnabled else { return }
+        ensureHapticsWarm()
+        tapHaptic.impactOccurred(intensity: intensity)
+        tapHaptic.prepare()
+    }
+
+    private func fireMissHaptic() {
+        guard hapticsEnabled else { return }
+        ensureHapticsWarm()
+        missHaptic.impactOccurred(intensity: 1.0)
+        missHaptic.prepare()
+    }
+
+    private func fireRigidHaptic() {
+        guard hapticsEnabled else { return }
+        ensureHapticsWarm()
+        rigidHaptic.impactOccurred()
+        rigidHaptic.prepare()
+    }
+
+    private func fireSelectionHaptic() {
+        guard hapticsEnabled else { return }
+        ensureHapticsWarm()
+        selectionHaptic.selectionChanged()
+        selectionHaptic.prepare()
+    }
+
+    private func loadDictionaryPrefs() {
+        let ud = UserDefaults.standard
+        userLearnedWords = ud.stringArray(forKey: "crisp_userLearnedWords") ?? []
+        blockedWords = Set(ud.stringArray(forKey: "crisp_blockedWords") ?? [])
+        neverAskWords = Set(ud.stringArray(forKey: "crisp_neverAskWords") ?? [])
+        if !dictPrefsLoaded {
+            dictPrefsLoaded = true
+            for w in userLearnedWords {
+                engine.learnWord(w)
+            }
+            for w in blockedWords {
+                engine.removeWord(w)
+            }
+        }
+    }
+
+    private func saveDictionaryPrefs() {
+        let ud = UserDefaults.standard
+        ud.set(userLearnedWords, forKey: "crisp_userLearnedWords")
+        ud.set(Array(blockedWords), forKey: "crisp_blockedWords")
+        ud.set(Array(neverAskWords), forKey: "crisp_neverAskWords")
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -265,6 +369,11 @@ final class KeyboardViewController: UIInputViewController {
             btn.layer.cornerRadius = 10
             btn.layer.cornerCurve = .continuous
             btn.addTarget(self, action: #selector(onCandidateTapped(_:)), for: .touchUpInside)
+            if idx == 0 {
+                let lp = UILongPressGestureRecognizer(target: self, action: #selector(onLiteralLongPressed(_:)))
+                lp.minimumPressDuration = 0.35
+                btn.addGestureRecognizer(lp)
+            }
             candidateButtons.append(btn)
             chipsStack.addArrangedSubview(btn)
 
@@ -302,6 +411,7 @@ final class KeyboardViewController: UIInputViewController {
         view.addSubview(diagLabel)
 
         setupQuickToolsBar()
+        setupLearnPromptBar()
 
         keyCanvas.translatesAutoresizingMaskIntoConstraints = false
         keyCanvas.delegate = self
@@ -309,6 +419,7 @@ final class KeyboardViewController: UIInputViewController {
         view.addSubview(keyCanvas)
 
         setupPaletteDrawer()
+        setupDictReviewDrawer()
 
         NSLayoutConstraint.activate([
             // Keep strictly inside view.bounds with tight 32pt height
@@ -337,9 +448,435 @@ final class KeyboardViewController: UIInputViewController {
             paletteDrawer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             paletteDrawer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             paletteDrawer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: 0),
+
+            dictReviewDrawer.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: 0),
+            dictReviewDrawer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            dictReviewDrawer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            dictReviewDrawer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: 0),
         ])
         view.bringSubviewToFront(diagLabel)
         view.bringSubviewToFront(diagToggleButton)
+        view.bringSubviewToFront(learnPromptBar)
+    }
+
+    private func setupLearnPromptBar() {
+        learnPromptBar.isHidden = true
+        learnPromptBar.layer.cornerRadius = 10
+        learnPromptBar.layer.cornerCurve = .continuous
+        learnPromptBar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(learnPromptBar)
+
+        let stack = UIStackView()
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        learnPromptBar.addSubview(stack)
+
+        learnPromptLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
+        learnPromptLabel.lineBreakMode = .byTruncatingMiddle
+        learnPromptLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        stack.addArrangedSubview(learnPromptLabel)
+
+        let addBtn = UIButton(type: .system)
+        addBtn.setTitle("Add", for: .normal)
+        addBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        addBtn.setTitleColor(.white, for: .normal)
+        addBtn.backgroundColor = .systemGreen
+        addBtn.layer.cornerRadius = 7
+        addBtn.contentEdgeInsets = UIEdgeInsets(top: 3, left: 9, bottom: 3, right: 9)
+        addBtn.addAction(UIAction { [weak self] _ in self?.confirmLearnPendingWord() }, for: .touchUpInside)
+        stack.addArrangedSubview(addBtn)
+
+        let neverBtn = UIButton(type: .system)
+        neverBtn.setTitle("Never", for: .normal)
+        neverBtn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
+        neverBtn.setTitleColor(.secondaryLabel, for: .normal)
+        neverBtn.backgroundColor = UIColor.secondarySystemFill
+        neverBtn.layer.cornerRadius = 7
+        neverBtn.contentEdgeInsets = UIEdgeInsets(top: 3, left: 7, bottom: 3, right: 7)
+        neverBtn.addAction(UIAction { [weak self] _ in self?.neverAskPendingWord() }, for: .touchUpInside)
+        stack.addArrangedSubview(neverBtn)
+
+        let closeBtn = UIButton(type: .system)
+        closeBtn.setTitle("✕", for: .normal)
+        closeBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        closeBtn.contentEdgeInsets = UIEdgeInsets(top: 2, left: 5, bottom: 2, right: 5)
+        closeBtn.addAction(UIAction { [weak self] _ in self?.hideLearnPromptBar() }, for: .touchUpInside)
+        stack.addArrangedSubview(closeBtn)
+
+        NSLayoutConstraint.activate([
+            learnPromptBar.topAnchor.constraint(equalTo: view.topAnchor, constant: 1),
+            learnPromptBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
+            learnPromptBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
+            learnPromptBar.heightAnchor.constraint(equalToConstant: 30),
+
+            stack.topAnchor.constraint(equalTo: learnPromptBar.topAnchor, constant: 2),
+            stack.bottomAnchor.constraint(equalTo: learnPromptBar.bottomAnchor, constant: -2),
+            stack.leadingAnchor.constraint(equalTo: learnPromptBar.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: learnPromptBar.trailingAnchor, constant: -6),
+        ])
+    }
+
+    @objc private func onLiteralLongPressed(_ gr: UILongPressGestureRecognizer) {
+        guard gr.state == .began else { return }
+        let rawTitle = candidateButtons.first?.title(for: .normal) ?? ""
+        let trimmed = rawTitle.trimmingCharacters(in: CharacterSet(charactersIn: "“”\"' "))
+        let word = trimmed.isEmpty ? lastEngineActiveWord.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
+        guard !word.isEmpty else { return }
+        let low = word.lowercased()
+        guard !neverAskWords.contains(low) else { return }
+        if userLearnedWords.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame }) {
+            return
+        }
+        fireRigidHaptic()
+        pendingLearnWord = word
+        let isLight = resolvedTheme() == .light
+        learnPromptBar.backgroundColor = isLight
+            ? UIColor(white: 0.95, alpha: 0.98)
+            : UIColor(white: 0.16, alpha: 0.98)
+        learnPromptLabel.textColor = isLight ? .black : .white
+        learnPromptLabel.text = "Add “\(word)” to dict?"
+        learnPromptBar.isHidden = false
+    }
+
+    private func confirmLearnPendingWord() {
+        guard let word = pendingLearnWord else { return }
+        fireSelectionHaptic()
+        engine.learnWord(word)
+        let low = word.lowercased()
+        blockedWords.remove(low)
+        if !userLearnedWords.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame }) {
+            userLearnedWords.insert(word, at: 0)
+        }
+        saveDictionaryPrefs()
+        hideLearnPromptBar()
+    }
+
+    private func neverAskPendingWord() {
+        guard let word = pendingLearnWord else { return }
+        fireSelectionHaptic()
+        neverAskWords.insert(word.lowercased())
+        saveDictionaryPrefs()
+        hideLearnPromptBar()
+    }
+
+    private func hideLearnPromptBar() {
+        pendingLearnWord = nil
+        learnPromptBar.isHidden = true
+    }
+
+    // MARK: - Tinder-Style Dictionary Review Deck (Symbols Mode `📖`)
+
+    private func setupDictReviewDrawer() {
+        dictReviewDrawer.isHidden = true
+        dictReviewDrawer.backgroundColor = .clear
+        dictReviewDrawer.clipsToBounds = true
+        dictReviewDrawer.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(dictReviewDrawer)
+
+        let topBar = UIStackView()
+        topBar.axis = .horizontal
+        topBar.alignment = .center
+        topBar.distribution = .equalSpacing
+        topBar.translatesAutoresizingMaskIntoConstraints = false
+        dictReviewDrawer.addSubview(topBar)
+
+        dictScopeButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        dictScopeButton.layer.cornerRadius = 8
+        dictScopeButton.contentEdgeInsets = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
+        dictScopeButton.addAction(UIAction { [weak self] _ in
+            guard let self = self else { return }
+            self.fireSelectionHaptic()
+            self.dictShowAllMode.toggle()
+            self.reloadDictDeck()
+        }, for: .touchUpInside)
+        topBar.addArrangedSubview(dictScopeButton)
+
+        dictCountLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+        dictCountLabel.textAlignment = .center
+        topBar.addArrangedSubview(dictCountLabel)
+
+        let doneBtn = UIButton(type: .system)
+        doneBtn.setTitle("Done", for: .normal)
+        doneBtn.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        doneBtn.addAction(UIAction { [weak self] _ in
+            self?.closeDictReviewDrawer()
+        }, for: .touchUpInside)
+        topBar.addArrangedSubview(doneBtn)
+
+        dictCardView.layer.cornerRadius = 16
+        dictCardView.layer.cornerCurve = .continuous
+        dictCardView.layer.shadowColor = UIColor.black.cgColor
+        dictCardView.layer.shadowOpacity = 0.22
+        dictCardView.layer.shadowRadius = 8
+        dictCardView.layer.shadowOffset = CGSize(width: 0, height: 3)
+        dictCardView.translatesAutoresizingMaskIntoConstraints = false
+        dictReviewDrawer.addSubview(dictCardView)
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(onDictCardPanned(_:)))
+        dictCardView.addGestureRecognizer(pan)
+
+        dictCardWordLabel.font = .systemFont(ofSize: 28, weight: .semibold)
+        dictCardWordLabel.textAlignment = .center
+        dictCardWordLabel.adjustsFontSizeToFitWidth = true
+        dictCardWordLabel.minimumScaleFactor = 0.6
+        dictCardWordLabel.translatesAutoresizingMaskIntoConstraints = false
+        dictCardView.addSubview(dictCardWordLabel)
+
+        dictCardBadgeLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        dictCardBadgeLabel.textAlignment = .center
+        dictCardBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        dictCardView.addSubview(dictCardBadgeLabel)
+
+        dictCardStampLabel.font = .systemFont(ofSize: 13, weight: .heavy)
+        dictCardStampLabel.textAlignment = .center
+        dictCardStampLabel.layer.cornerRadius = 6
+        dictCardStampLabel.layer.borderWidth = 1.5
+        dictCardStampLabel.alpha = 0
+        dictCardStampLabel.translatesAutoresizingMaskIntoConstraints = false
+        dictCardView.addSubview(dictCardStampLabel)
+
+        dictEmptyLabel.font = .systemFont(ofSize: 14, weight: .medium)
+        dictEmptyLabel.textAlignment = .center
+        dictEmptyLabel.numberOfLines = 2
+        dictEmptyLabel.isHidden = true
+        dictEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        dictReviewDrawer.addSubview(dictEmptyLabel)
+
+        let actionsBar = UIStackView()
+        actionsBar.axis = .horizontal
+        actionsBar.distribution = .fillEqually
+        actionsBar.spacing = 8
+        actionsBar.translatesAutoresizingMaskIntoConstraints = false
+        dictReviewDrawer.addSubview(actionsBar)
+
+        let removeBtn = UIButton(type: .system)
+        removeBtn.setTitle("✕ Remove", for: .normal)
+        removeBtn.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        removeBtn.setTitleColor(.systemRed, for: .normal)
+        removeBtn.backgroundColor = UIColor.systemRed.withAlphaComponent(0.15)
+        removeBtn.layer.cornerRadius = 10
+        removeBtn.addAction(UIAction { [weak self] _ in self?.animateDictDecision(.remove) }, for: .touchUpInside)
+        actionsBar.addArrangedSubview(removeBtn)
+
+        let neverBtn = UIButton(type: .system)
+        neverBtn.setTitle("Never Ask", for: .normal)
+        neverBtn.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        neverBtn.setTitleColor(.systemOrange, for: .normal)
+        neverBtn.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.15)
+        neverBtn.layer.cornerRadius = 10
+        neverBtn.addAction(UIAction { [weak self] _ in self?.animateDictDecision(.neverAsk) }, for: .touchUpInside)
+        actionsBar.addArrangedSubview(neverBtn)
+
+        let keepBtn = UIButton(type: .system)
+        keepBtn.setTitle("✓ Keep", for: .normal)
+        keepBtn.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        keepBtn.setTitleColor(.systemGreen, for: .normal)
+        keepBtn.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.15)
+        keepBtn.layer.cornerRadius = 10
+        keepBtn.addAction(UIAction { [weak self] _ in self?.animateDictDecision(.keep) }, for: .touchUpInside)
+        actionsBar.addArrangedSubview(keepBtn)
+
+        NSLayoutConstraint.activate([
+            topBar.topAnchor.constraint(equalTo: dictReviewDrawer.topAnchor, constant: 4),
+            topBar.leadingAnchor.constraint(equalTo: dictReviewDrawer.leadingAnchor, constant: 12),
+            topBar.trailingAnchor.constraint(equalTo: dictReviewDrawer.trailingAnchor, constant: -12),
+            topBar.heightAnchor.constraint(equalToConstant: 28),
+
+            dictCardView.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 8),
+            dictCardView.leadingAnchor.constraint(equalTo: dictReviewDrawer.leadingAnchor, constant: 24),
+            dictCardView.trailingAnchor.constraint(equalTo: dictReviewDrawer.trailingAnchor, constant: -24),
+            dictCardView.bottomAnchor.constraint(equalTo: actionsBar.topAnchor, constant: -10),
+
+            dictCardWordLabel.centerXAnchor.constraint(equalTo: dictCardView.centerXAnchor),
+            dictCardWordLabel.centerYAnchor.constraint(equalTo: dictCardView.centerYAnchor, constant: -8),
+            dictCardWordLabel.leadingAnchor.constraint(equalTo: dictCardView.leadingAnchor, constant: 16),
+            dictCardWordLabel.trailingAnchor.constraint(equalTo: dictCardView.trailingAnchor, constant: -16),
+
+            dictCardBadgeLabel.topAnchor.constraint(equalTo: dictCardWordLabel.bottomAnchor, constant: 4),
+            dictCardBadgeLabel.centerXAnchor.constraint(equalTo: dictCardView.centerXAnchor),
+
+            dictCardStampLabel.topAnchor.constraint(equalTo: dictCardView.topAnchor, constant: 8),
+            dictCardStampLabel.centerXAnchor.constraint(equalTo: dictCardView.centerXAnchor),
+            dictCardStampLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 76),
+            dictCardStampLabel.heightAnchor.constraint(equalToConstant: 22),
+
+            dictEmptyLabel.centerXAnchor.constraint(equalTo: dictCardView.centerXAnchor),
+            dictEmptyLabel.centerYAnchor.constraint(equalTo: dictCardView.centerYAnchor),
+            dictEmptyLabel.leadingAnchor.constraint(equalTo: dictReviewDrawer.leadingAnchor, constant: 24),
+            dictEmptyLabel.trailingAnchor.constraint(equalTo: dictReviewDrawer.trailingAnchor, constant: -24),
+
+            actionsBar.leadingAnchor.constraint(equalTo: dictReviewDrawer.leadingAnchor, constant: 12),
+            actionsBar.trailingAnchor.constraint(equalTo: dictReviewDrawer.trailingAnchor, constant: -12),
+            actionsBar.bottomAnchor.constraint(equalTo: dictReviewDrawer.bottomAnchor, constant: -6),
+            actionsBar.heightAnchor.constraint(equalToConstant: 36),
+        ])
+    }
+
+    private enum DictSwipeDecision {
+        case remove
+        case keep
+        case neverAsk
+    }
+
+    private func openDictReviewDrawer() {
+        hideLearnPromptBar()
+        paletteDrawer.isHidden = true
+        keyCanvas.isHidden = true
+        dictReviewDrawer.isHidden = false
+        let customAvailable = userLearnedWords.contains { !neverAskWords.contains($0.lowercased()) }
+        dictShowAllMode = !customAvailable
+        reloadDictDeck()
+    }
+
+    private func closeDictReviewDrawer() {
+        fireSelectionHaptic()
+        dictReviewDrawer.isHidden = true
+        keyCanvas.isHidden = false
+    }
+
+    private func reloadDictDeck() {
+        dictDeckWords.removeAll()
+        dictDeckIndex = 0
+        dictFetchOffset = 0
+        var seen = Set<String>()
+
+        for w in userLearnedWords {
+            let low = w.lowercased()
+            if !neverAskWords.contains(low) && !blockedWords.contains(low) && seen.insert(low).inserted {
+                dictDeckWords.append(w)
+            }
+        }
+        if dictShowAllMode {
+            appendMoreBuiltInDictWords(existingSeen: &seen)
+        }
+        renderCurrentDictCard()
+    }
+
+    private func appendMoreBuiltInDictWords(existingSeen: inout Set<String>) {
+        let batch = engine.exportDictWords(offset: dictFetchOffset, limit: 250)
+        dictFetchOffset += 250
+        for w in batch {
+            let low = w.lowercased()
+            if !neverAskWords.contains(low) && !blockedWords.contains(low) && existingSeen.insert(low).inserted {
+                dictDeckWords.append(w)
+            }
+        }
+    }
+
+    private func renderCurrentDictCard() {
+        let isLight = resolvedTheme() == .light
+        dictScopeButton.setTitle(dictShowAllMode ? "All Dict ▾" : "My Words ▾", for: .normal)
+        dictScopeButton.backgroundColor = isLight ? UIColor(white: 0.0, alpha: 0.08) : UIColor(white: 1.0, alpha: 0.14)
+        dictScopeButton.setTitleColor(isLight ? .black : .white, for: .normal)
+        dictCountLabel.textColor = isLight ? UIColor(white: 0.0, alpha: 0.55) : UIColor(white: 1.0, alpha: 0.6)
+        dictCardView.backgroundColor = isLight ? .white : UIColor(white: 0.22, alpha: 1.0)
+        dictCardWordLabel.textColor = isLight ? .black : .white
+        dictCardBadgeLabel.textColor = isLight ? UIColor(white: 0.0, alpha: 0.5) : UIColor(white: 1.0, alpha: 0.55)
+        dictEmptyLabel.textColor = isLight ? UIColor(white: 0.0, alpha: 0.6) : UIColor(white: 1.0, alpha: 0.65)
+
+        if dictShowAllMode && dictDeckIndex + 10 >= dictDeckWords.count {
+            var seen = Set(dictDeckWords.map { $0.lowercased() })
+            appendMoreBuiltInDictWords(existingSeen: &seen)
+        }
+
+        dictCardView.transform = .identity
+        dictCardView.alpha = 1
+        dictCardStampLabel.alpha = 0
+
+        guard dictDeckIndex < dictDeckWords.count else {
+            dictCardView.isHidden = true
+            dictEmptyLabel.isHidden = false
+            dictEmptyLabel.text = dictShowAllMode
+                ? "All dictionary words reviewed!"
+                : "No custom words to review.\nTap “My Words ▾” to browse All Dict."
+            dictCountLabel.text = "0 / 0"
+            return
+        }
+
+        let word = dictDeckWords[dictDeckIndex]
+        let isCustom = userLearnedWords.contains { $0.caseInsensitiveCompare(word) == .orderedSame }
+        dictCardView.isHidden = false
+        dictEmptyLabel.isHidden = true
+        dictCardWordLabel.text = word
+        dictCardBadgeLabel.text = isCustom ? "★ Custom word · swipe ← remove / → keep" : "Dictionary · swipe ← remove / → keep"
+        dictCountLabel.text = "\(dictDeckIndex + 1) / \(dictDeckWords.count)\(dictShowAllMode ? "+" : "")"
+    }
+
+    @objc private func onDictCardPanned(_ gr: UIPanGestureRecognizer) {
+        let tx = gr.translation(in: dictReviewDrawer).x
+        switch gr.state {
+        case .changed:
+            let angle = (tx / 420.0) * 0.28
+            dictCardView.transform = CGAffineTransform(translationX: tx, y: 0).rotated(by: angle)
+            let progress = min(1.0, abs(tx) / 65.0)
+            dictCardStampLabel.alpha = progress
+            if tx < -8 {
+                dictCardStampLabel.text = " REMOVE "
+                dictCardStampLabel.textColor = .systemRed
+                dictCardStampLabel.layer.borderColor = UIColor.systemRed.cgColor
+            } else if tx > 8 {
+                dictCardStampLabel.text = " KEEP "
+                dictCardStampLabel.textColor = .systemGreen
+                dictCardStampLabel.layer.borderColor = UIColor.systemGreen.cgColor
+            } else {
+                dictCardStampLabel.alpha = 0
+            }
+        case .ended, .cancelled:
+            let vx = gr.velocity(in: dictReviewDrawer).x
+            if tx < -65 || vx < -450 {
+                animateDictDecision(.remove)
+            } else if tx > 65 || vx > 450 {
+                animateDictDecision(.keep)
+            } else {
+                UIView.animate(withDuration: 0.22, delay: 0, usingSpringWithDamping: 0.72, initialSpringVelocity: 0.5) {
+                    self.dictCardView.transform = .identity
+                    self.dictCardStampLabel.alpha = 0
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    private func animateDictDecision(_ decision: DictSwipeDecision) {
+        guard dictDeckIndex < dictDeckWords.count else { return }
+        let word = dictDeckWords[dictDeckIndex]
+        let low = word.lowercased()
+
+        switch decision {
+        case .remove:
+            fireMissHaptic()
+            engine.removeWord(word)
+            userLearnedWords.removeAll { $0.caseInsensitiveCompare(word) == .orderedSame }
+            blockedWords.insert(low)
+            saveDictionaryPrefs()
+        case .neverAsk:
+            fireSelectionHaptic()
+            neverAskWords.insert(low)
+            saveDictionaryPrefs()
+        case .keep:
+            fireTapHaptic(intensity: 0.65)
+        }
+
+        let targetTransform: CGAffineTransform
+        switch decision {
+        case .remove:
+            targetTransform = CGAffineTransform(translationX: -view.bounds.width, y: 12).rotated(by: -0.25)
+        case .keep:
+            targetTransform = CGAffineTransform(translationX: view.bounds.width, y: 12).rotated(by: 0.25)
+        case .neverAsk:
+            targetTransform = CGAffineTransform(translationX: 0, y: -60).scaledBy(x: 0.85, y: 0.85)
+        }
+
+        UIView.animate(withDuration: 0.18, animations: {
+            self.dictCardView.transform = targetTransform
+            self.dictCardView.alpha = 0
+        }, completion: { _ in
+            self.dictDeckIndex += 1
+            self.renderCurrentDictCard()
+        })
     }
 
     private func setupQuickToolsBar() {
@@ -794,14 +1331,12 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     @objc private func onCandidateTapped(_ sender: UIButton) {
+        hideLearnPromptBar()
         let displayIdx = sender.tag
         guard displayIdx >= 0, displayIdx < displayedToEngineSlot.count else { return }
         let engineSlot = displayedToEngineSlot[displayIdx]
         guard engineSlot >= 0 else { return }
-        if hapticsEnabled {
-            selectionHaptic.selectionChanged()
-            selectionHaptic.prepare()
-        }
+        fireSelectionHaptic()
         if let payload = engine.acceptCandidate(slot: engineSlot) {
             applyAction(payload)
         }
@@ -822,19 +1357,15 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
         nearestLabel: String
     ) {
         let t0 = ProcessInfo.processInfo.systemUptime
+        hideLearnPromptBar()
         if clickSoundEnabled { UIDevice.current.playInputClick() }
-        if hapticsEnabled {
-            if isLongPress {
-                rigidHaptic.impactOccurred()
-                rigidHaptic.prepare()
-            } else if wasInKeyBox {
-                tapHaptic.impactOccurred(intensity: 0.65)
-                tapHaptic.prepare()
-            } else {
-                // Strong heavy thump when landing in a gap between keys for instant muscle-memory feedback
-                missHaptic.impactOccurred(intensity: 1.0)
-                missHaptic.prepare()
-            }
+        if isLongPress {
+            fireRigidHaptic()
+        } else if wasInKeyBox {
+            fireTapHaptic(intensity: 0.65)
+        } else {
+            // Strong heavy thump when landing in a gap between keys for instant muscle-memory feedback
+            fireMissHaptic()
         }
         // Guard against engine/text-field desync: if the text before cursor no longer ends with
         // what the engine thinks the active word is, resync cleanly before processing this tap!
@@ -873,10 +1404,7 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
     }
 
     func canvasDidSwipe(normalizedPoints: [CGPoint], timestampMs: UInt64) -> Bool {
-        if hapticsEnabled {
-            selectionHaptic.selectionChanged()
-            selectionHaptic.prepare()
-        }
+        fireSelectionHaptic()
         if let payload = engine.onSwipe(normalizedPoints: normalizedPoints, timestampMs: timestampMs),
            !payload.insert.isEmpty
         {
@@ -891,23 +1419,20 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
         if steps != 0 {
             lastSelfMutationUptime = ProcessInfo.processInfo.systemUptime
             textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
-            if hapticsEnabled {
-                selectionHaptic.selectionChanged()
-                selectionHaptic.prepare()
-            }
+            fireSelectionHaptic()
             updateCandidateBar(candidates: [], autoIndex: -1)
         }
     }
 
     func canvasDidScrubBackspace(totalDeltaXNorm: CGFloat) {
-        if hapticsEnabled { rigidHaptic.impactOccurred() }
+        fireRigidHaptic()
         if let payload = engine.onBackspaceScrub(deltaXNorm: totalDeltaXNorm) {
             applyAction(payload)
         }
     }
 
     func canvasDidRepeatBackspace(wholeWord: Bool) {
-        if hapticsEnabled { tapHaptic.impactOccurred() }
+        fireTapHaptic(intensity: 0.65)
         if wholeWord {
             if let payload = engine.onBackspaceScrub(deltaXNorm: -0.13) {
                 applyAction(payload)
@@ -927,21 +1452,20 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
     }
 
     func canvasDidTapEmojiButton() {
-        if hapticsEnabled {
-            tapHaptic.impactOccurred()
-            tapHaptic.prepare()
-        }
+        fireTapHaptic(intensity: 0.65)
         togglePaletteDrawer()
     }
 
     func canvasDidTapRetryButton() {
-        if hapticsEnabled {
-            selectionHaptic.selectionChanged()
-            selectionHaptic.prepare()
-        }
+        fireSelectionHaptic()
         if let payload = engine.cycleLastWord() {
             applyAction(payload)
         }
+    }
+
+    func canvasDidTapDictionaryButton() {
+        fireSelectionHaptic()
+        openDictReviewDrawer()
     }
 }
 
@@ -965,6 +1489,7 @@ protocol MultiThumbCanvasDelegate: AnyObject {
     func canvasDidExpandFullWidth()
     func canvasDidTapEmojiButton()
     func canvasDidTapRetryButton()
+    func canvasDidTapDictionaryButton()
 }
 
 final class MultiThumbCanvasView: UIView {
@@ -1118,12 +1643,14 @@ final class MultiThumbCanvasView: UIView {
                 retryKeyRect = retryFrame
 
                 let retryLayer = makeKeycapLayer(frame: retryFrame, fill: specialFill)
+                let leftSymPrimary = snap.symbols_mode ? "book.closed" : "arrow.trianglehead.2.clockwise"
+                let leftSymFallback = snap.symbols_mode ? "book" : "arrow.2.circlepath"
                 if let img = renderedSymbolImage(
-                    named: "arrow.trianglehead.2.clockwise",
+                    named: leftSymPrimary,
                     pointSize: 18,
                     color: UIColor(cgColor: textColor)
                 ) ?? renderedSymbolImage(
-                    named: "arrow.2.circlepath",
+                    named: leftSymFallback,
                     pointSize: 18,
                     color: UIColor(cgColor: textColor)
                 ) {
@@ -1400,7 +1927,11 @@ final class MultiThumbCanvasView: UIView {
                 continue
             }
             if let rRect = retryKeyRect, rRect.insetBy(dx: -3, dy: -4).contains(pt) {
-                delegate?.canvasDidTapRetryButton()
+                if layoutSnapshot?.symbols_mode == true {
+                    delegate?.canvasDidTapDictionaryButton()
+                } else {
+                    delegate?.canvasDidTapRetryButton()
+                }
                 continue
             }
 

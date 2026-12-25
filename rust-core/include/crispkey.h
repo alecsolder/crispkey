@@ -30,6 +30,8 @@ void crisp_engine_add_snippet(
 
 void crisp_engine_sync_context(CrispEngine* engine, const uint8_t* utf8_ptr, size_t utf8_len);
 void crisp_engine_learn_word(CrispEngine* engine, const uint8_t* utf8_ptr, size_t utf8_len);
+void crisp_engine_remove_word(CrispEngine* engine, const uint8_t* utf8_ptr, size_t utf8_len);
+size_t crisp_engine_export_dict_words(CrispEngine* engine, uint32_t offset, uint32_t limit);
 
 size_t crisp_engine_on_tap(
     CrispEngine* engine,

@@ -111,6 +111,20 @@ final class CrispEngineBridge {
         }
     }
 
+    func removeWord(_ word: String) {
+        guard let ptr = raw, !word.isEmpty else { return }
+        let bytes = Array(word.utf8)
+        bytes.withUnsafeBufferPointer { buf in
+            crisp_engine_remove_word(ptr, buf.baseAddress, buf.count)
+        }
+    }
+
+    func exportDictWords(offset: Int = 0, limit: Int = 200) -> [String] {
+        guard let ptr = raw else { return [] }
+        let len = crisp_engine_export_dict_words(ptr, UInt32(max(0, offset)), UInt32(max(1, limit)))
+        return decodeCurrentBuffer(ptr: ptr, len: len, as: [String].self) ?? []
+    }
+
     func exportLayout() -> CrispLayoutSnapshot? {
         guard let ptr = raw else { return nil }
         let len = crisp_engine_export_layout_json(ptr)
