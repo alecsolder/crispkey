@@ -179,7 +179,7 @@ final class KeyboardViewController: UIInputViewController {
             // Pro Max (width >= 420pt): 256pt -> glass top 609pt, 4x45pt keys (661..874pt)
             // Standard Pro (width < 420pt): 248pt -> 4x43pt keys
             let isProMax = UIScreen.main.bounds.width >= 420
-            let base: CGFloat = isProMax ? 256 : 248
+            let base: CGFloat = isProMax ? 262 : 252
             target = showNumberRowPref ? (base + 44) : base
         }
         heightConstraint?.constant = target
@@ -239,7 +239,7 @@ final class KeyboardViewController: UIInputViewController {
         view.clipsToBounds = false
         view.isMultipleTouchEnabled = true
         let isProMax = UIScreen.main.bounds.width >= 420
-        let baseH: CGFloat = isProMax ? 256 : 248
+        let baseH: CGFloat = isProMax ? 262 : 252
         let totalHeight: CGFloat = showNumberRow ? (baseH + 44) : baseH
         let hc = view.heightAnchor.constraint(equalToConstant: totalHeight)
         hc.priority = UILayoutPriority(999)
@@ -311,24 +311,24 @@ final class KeyboardViewController: UIInputViewController {
         setupPaletteDrawer()
 
         NSLayoutConstraint.activate([
-            // Sit up inside iOS 27's top glass band so suggestions align with Apple's native bar
-            candidateBar.topAnchor.constraint(equalTo: view.topAnchor, constant: -10),
+            // Keep strictly inside view.bounds so the active suggestion pill is never clipped at the top
+            candidateBar.topAnchor.constraint(equalTo: view.topAnchor, constant: 2),
             candidateBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
             candidateBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
-            candidateBar.heightAnchor.constraint(equalToConstant: 38),
+            candidateBar.heightAnchor.constraint(equalToConstant: 34),
 
-            diagToggleButton.topAnchor.constraint(equalTo: view.topAnchor, constant: -4),
+            diagToggleButton.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
             diagToggleButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4),
             diagToggleButton.widthAnchor.constraint(equalToConstant: 24),
             diagToggleButton.heightAnchor.constraint(equalToConstant: 24),
 
-            diagLabel.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: -2),
+            diagLabel.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: -1),
             diagLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
             diagLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
             diagLabel.heightAnchor.constraint(equalToConstant: 12),
 
             // Strictly inside view.bounds with ZERO gap above Row 1 and ZERO overflow past view.bottom
-            keyCanvas.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: 2),
+            keyCanvas.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: 0),
             keyCanvas.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             keyCanvas.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             keyCanvas.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: 0),
