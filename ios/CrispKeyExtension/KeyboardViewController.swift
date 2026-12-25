@@ -582,15 +582,9 @@ final class KeyboardViewController: UIInputViewController {
         topBar.translatesAutoresizingMaskIntoConstraints = false
         dictReviewDrawer.addSubview(topBar)
 
-        dictScopeButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
-        dictScopeButton.layer.cornerRadius = 8
-        dictScopeButton.contentEdgeInsets = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
-        dictScopeButton.addAction(UIAction { [weak self] _ in
-            guard let self = self else { return }
-            self.fireSelectionHaptic()
-            self.dictShowAllMode.toggle()
-            self.reloadDictDeck()
-        }, for: .touchUpInside)
+        dictScopeButton.setTitle("My Words", for: .normal)
+        dictScopeButton.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        dictScopeButton.isUserInteractionEnabled = false
         topBar.addArrangedSubview(dictScopeButton)
 
         dictCountLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
@@ -725,8 +719,6 @@ final class KeyboardViewController: UIInputViewController {
         paletteDrawer.isHidden = true
         keyCanvas.isHidden = true
         dictReviewDrawer.isHidden = false
-        let customAvailable = userLearnedWords.contains { !neverAskWords.contains($0.lowercased()) }
-        dictShowAllMode = !customAvailable
         reloadDictDeck()
     }
 
@@ -739,7 +731,6 @@ final class KeyboardViewController: UIInputViewController {
     private func reloadDictDeck() {
         dictDeckWords.removeAll()
         dictDeckIndex = 0
-        dictFetchOffset = 0
         var seen = Set<String>()
 
         for w in userLearnedWords {
@@ -748,38 +739,19 @@ final class KeyboardViewController: UIInputViewController {
                 dictDeckWords.append(w)
             }
         }
-        if dictShowAllMode {
-            appendMoreBuiltInDictWords(existingSeen: &seen)
-        }
         renderCurrentDictCard()
-    }
-
-    private func appendMoreBuiltInDictWords(existingSeen: inout Set<String>) {
-        let batch = engine.exportDictWords(offset: dictFetchOffset, limit: 250)
-        dictFetchOffset += 250
-        for w in batch {
-            let low = w.lowercased()
-            if !neverAskWords.contains(low) && !blockedWords.contains(low) && existingSeen.insert(low).inserted {
-                dictDeckWords.append(w)
-            }
-        }
     }
 
     private func renderCurrentDictCard() {
         let isLight = resolvedTheme() == .light
-        dictScopeButton.setTitle(dictShowAllMode ? "All Dict ▾" : "My Words ▾", for: .normal)
-        dictScopeButton.backgroundColor = isLight ? UIColor(white: 0.0, alpha: 0.08) : UIColor(white: 1.0, alpha: 0.14)
+        dictScopeButton.setTitle("My Words", for: .normal)
+        dictScopeButton.backgroundColor = .clear
         dictScopeButton.setTitleColor(isLight ? .black : .white, for: .normal)
         dictCountLabel.textColor = isLight ? UIColor(white: 0.0, alpha: 0.55) : UIColor(white: 1.0, alpha: 0.6)
         dictCardView.backgroundColor = isLight ? .white : UIColor(white: 0.22, alpha: 1.0)
         dictCardWordLabel.textColor = isLight ? .black : .white
         dictCardBadgeLabel.textColor = isLight ? UIColor(white: 0.0, alpha: 0.5) : UIColor(white: 1.0, alpha: 0.55)
         dictEmptyLabel.textColor = isLight ? UIColor(white: 0.0, alpha: 0.6) : UIColor(white: 1.0, alpha: 0.65)
-
-        if dictShowAllMode && dictDeckIndex + 10 >= dictDeckWords.count {
-            var seen = Set(dictDeckWords.map { $0.lowercased() })
-            appendMoreBuiltInDictWords(existingSeen: &seen)
-        }
 
         dictCardView.transform = .identity
         dictCardView.alpha = 1
@@ -788,20 +760,17 @@ final class KeyboardViewController: UIInputViewController {
         guard dictDeckIndex < dictDeckWords.count else {
             dictCardView.isHidden = true
             dictEmptyLabel.isHidden = false
-            dictEmptyLabel.text = dictShowAllMode
-                ? "All dictionary words reviewed!"
-                : "No custom words to review.\nTap “My Words ▾” to browse All Dict."
+            dictEmptyLabel.text = "No added words to review.\nLong-press a “word” to add it."
             dictCountLabel.text = "0 / 0"
             return
         }
 
         let word = dictDeckWords[dictDeckIndex]
-        let isCustom = userLearnedWords.contains { $0.caseInsensitiveCompare(word) == .orderedSame }
         dictCardView.isHidden = false
         dictEmptyLabel.isHidden = true
         dictCardWordLabel.text = word
-        dictCardBadgeLabel.text = isCustom ? "★ Custom word · swipe ← remove / → keep" : "Dictionary · swipe ← remove / → keep"
-        dictCountLabel.text = "\(dictDeckIndex + 1) / \(dictDeckWords.count)\(dictShowAllMode ? "+" : "")"
+        dictCardBadgeLabel.text = "swipe ← remove · → keep"
+        dictCountLabel.text = "\(dictDeckIndex + 1) / \(dictDeckWords.count)"
     }
 
     @objc private func onDictCardPanned(_ gr: UIPanGestureRecognizer) {
