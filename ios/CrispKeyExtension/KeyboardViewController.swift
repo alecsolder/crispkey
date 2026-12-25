@@ -86,7 +86,7 @@ final class KeyboardViewController: UIInputViewController {
     private var heightConstraint: NSLayoutConstraint?
 
     private var tapHaptic = UIImpactFeedbackGenerator(style: .light)
-    private var softHaptic = UIImpactFeedbackGenerator(style: .soft)
+    private var missHaptic = UIImpactFeedbackGenerator(style: .heavy)
     private var rigidHaptic = UIImpactFeedbackGenerator(style: .rigid)
     private var selectionHaptic = UISelectionFeedbackGenerator()
     private var hapticsEnabled = true
@@ -129,17 +129,17 @@ final class KeyboardViewController: UIInputViewController {
         // never gets stuck on a stale XPC session after hide/show or app switches.
         if #available(iOS 17.5, *) {
             tapHaptic = UIImpactFeedbackGenerator(style: .light, view: view)
-            softHaptic = UIImpactFeedbackGenerator(style: .soft, view: view)
+            missHaptic = UIImpactFeedbackGenerator(style: .heavy, view: view)
             rigidHaptic = UIImpactFeedbackGenerator(style: .rigid, view: view)
             selectionHaptic = UISelectionFeedbackGenerator(view: view)
         } else {
             tapHaptic = UIImpactFeedbackGenerator(style: .light)
-            softHaptic = UIImpactFeedbackGenerator(style: .soft)
+            missHaptic = UIImpactFeedbackGenerator(style: .heavy)
             rigidHaptic = UIImpactFeedbackGenerator(style: .rigid)
             selectionHaptic = UISelectionFeedbackGenerator()
         }
         tapHaptic.prepare()
-        softHaptic.prepare()
+        missHaptic.prepare()
         rigidHaptic.prepare()
         selectionHaptic.prepare()
     }
@@ -740,12 +740,12 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
                 rigidHaptic.impactOccurred()
                 rigidHaptic.prepare()
             } else if wasInKeyBox {
-                tapHaptic.impactOccurred(intensity: 0.72)
+                tapHaptic.impactOccurred(intensity: 0.65)
                 tapHaptic.prepare()
             } else {
-                // Distinct rounder/duller haptic when landing in a gap between keys
-                softHaptic.impactOccurred(intensity: 0.95)
-                softHaptic.prepare()
+                // Strong heavy thump when landing in a gap between keys for instant muscle-memory feedback
+                missHaptic.impactOccurred(intensity: 1.0)
+                missHaptic.prepare()
             }
         }
         // Guard against engine/text-field desync: if the text before cursor no longer ends with
