@@ -69,7 +69,7 @@ final class KeyboardViewController: UIInputViewController {
     private var displayedToEngineSlot: [Int] = [0, 1, 2]
     private let diagLabel = UILabel()
     private let diagToggleButton = UIButton(type: .system)
-    private var diagnosticsEnabled = false
+    private var diagnosticsEnabled = true
     private var diagTotalTaps = 0
     private var diagGapTaps = 0
     private var diagRescuedCancels = 0
