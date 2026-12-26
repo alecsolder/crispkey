@@ -36,6 +36,8 @@ struct CrispActionPayload: Decodable {
     let swiped: Bool
     let auto_index: Int
     let candidates: [String]
+    let posture: String?
+    let debug_note: String?
 }
 
 /// Zero-copy Swift wrapper over the Rust `CrispEngine*` C FFI (`crispkey.h`).

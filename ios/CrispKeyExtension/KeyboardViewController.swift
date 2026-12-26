@@ -1663,6 +1663,9 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
         )
         if let payload = payload {
             applyAction(payload)
+            if let note = payload.debug_note, note.hasPrefix("DYN:") {
+                keyCanvas.spawnWarpRing(xNorm: xNorm, yNorm: yNorm)
+            }
         }
 
         // Record privacy-safe tap + word-commit telemetry
@@ -1683,6 +1686,12 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
                 "rescued": wasRescuedCancel,
                 "ts": epochMs,
             ]
+            if let post = payload?.posture, !post.isEmpty {
+                tapEv["posture"] = post
+            }
+            if let note = payload?.debug_note, !note.isEmpty {
+                tapEv["note"] = note
+            }
             if !wasInKeyBox {
                 currentWordGapMisses += 1
                 if let act = payload?.active_word, !act.isEmpty, act.count <= 24 {
@@ -1726,10 +1735,24 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
         if diagnosticsEnabled {
             let zone = wasRescuedCancel ? "EDGE" : (wasInKeyBox ? "KEY" : "GAP")
             let msStr = String(format: "%.1fms", dtMs)
-            let act = payload?.active_word ?? ""
-            let top = payload?.candidates.first ?? "-"
-            let wordInfo = act.isEmpty ? "" : " '\(act)'→\(top)"
-            diagLabel.text = "\(nearestLabel)·\(zone)·\(msStr)\(wordInfo) | T:\(diagTotalTaps) G:\(diagGapTaps)"
+            let post = payload?.posture ?? "2T"
+            let note = payload?.debug_note ?? ""
+            if !note.isEmpty {
+                diagLabel.text = "[\(post)] ⚡\(note) · \(zone) \(msStr)"
+                if note.hasPrefix("DYN:") {
+                    diagLabel.textColor = UIColor.systemPurple
+                } else if note.hasPrefix("RETRO:") || note.hasPrefix("CTX:") {
+                    diagLabel.textColor = UIColor.systemCyan
+                } else {
+                    diagLabel.textColor = UIColor.systemOrange
+                }
+            } else {
+                let act = payload?.active_word ?? ""
+                let top = payload?.candidates.first ?? "-"
+                let wordInfo = act.isEmpty ? "" : " '\(act)'→\(top)"
+                diagLabel.text = "[\(post)] \(nearestLabel)·\(zone)·\(msStr)\(wordInfo) | G:\(diagGapTaps)"
+                diagLabel.textColor = (resolvedTheme() == .light ? UIColor.black : UIColor.white).withAlphaComponent(0.55)
+            }
         }
     }
 
@@ -2591,6 +2614,31 @@ final class MultiThumbCanvasView: UIView {
             keyDxNorm: keyDxNorm,
             keyDyNorm: keyDyNorm
         )
+    }
+
+    func spawnWarpRing(xNorm: CGFloat, yNorm: CGFloat) {
+        guard showTapDots, bounds.width > 0, bounds.height > 0 else { return }
+        let pt = CGPoint(x: xNorm * bounds.width, y: yNorm * bounds.height)
+        let ring = CALayer()
+        let r: CGFloat = 11
+        ring.frame = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
+        ring.cornerRadius = r
+        ring.zPosition = 98
+        ring.borderWidth = 2.5
+        ring.borderColor = UIColor.systemPurple.cgColor
+        ring.backgroundColor = UIColor.systemPurple.withAlphaComponent(0.28).cgColor
+        layer.addSublayer(ring)
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1.0
+        fade.toValue = 0.0
+        fade.duration = 1.4
+        fade.fillMode = .forwards
+        fade.isRemovedOnCompletion = false
+        ring.add(fade, forKey: "fade")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.45) {
+            ring.removeFromSuperlayer()
+        }
     }
 
     private func spawnTapDot(at pt: CGPoint, inBox: Bool, rescued: Bool) {

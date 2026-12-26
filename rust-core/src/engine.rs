@@ -98,6 +98,7 @@ pub struct CrispEngine {
     undo_stack: Vec<UndoRecord>,
     redo_stack: Vec<UndoRecord>,
 
+    last_debug_note: String,
     pub last_json_response: String,
 }
 
@@ -132,6 +133,7 @@ impl CrispEngine {
             trackpad_accum: 0.0,
             undo_stack: Vec::with_capacity(32),
             redo_stack: Vec::with_capacity(32),
+            last_debug_note: String::with_capacity(48),
             last_json_response: String::with_capacity(640),
         };
         eng.populate_next_word_candidates();
@@ -639,6 +641,7 @@ impl CrispEngine {
 
         let x = x_down.clamp(0.0, 1.0);
         let y = y_down.clamp(0.0, 1.0);
+        self.last_debug_note.clear();
         self.calibrator.observe_tap_timing(x, timestamp_ms);
 
         // Anchored Dynamic Invisible Key-Target Resizing (Gunawardana et al., ACM IUI 2010):
@@ -650,14 +653,20 @@ impl CrispEngine {
             && (self.active_raw.is_empty()
                 || (self.active_raw.chars().all(|c| c.is_ascii_alphabetic())
                     && ContextGuard::classify(&self.context_tail, &self.active_raw) == TypingContextMode::NormalProse));
+        let geom_key = *self.layout.nearest_key(x, y);
         let key = if use_dynamic {
             let pref_low: String = self.active_raw.chars().map(|c| c.to_ascii_lowercase()).collect();
             let cal_opt = if self.calibrator.enabled { Some(&self.calibrator) } else { None };
             let prev_tap = self.active_taps.last().copied();
-            self.layout
-                .resolve_anchored_dynamic_key(x, y, &pref_low, &self.lexicon, cal_opt, prev_tap)
+            let resolved = self
+                .layout
+                .resolve_anchored_dynamic_key(x, y, &pref_low, &self.lexicon, cal_opt, prev_tap);
+            if resolved.label_lower != geom_key.label_lower {
+                self.last_debug_note = format!("DYN:{}→{}", geom_key.label_lower, resolved.label_lower);
+            }
+            resolved
         } else {
-            *self.layout.nearest_key(x, y)
+            geom_key
         };
 
         let mut res = ActionResult {
@@ -1304,6 +1313,7 @@ impl CrispEngine {
             if self.retroactive_beam_enabled {
                 if let Some(ctx_fixed) = context_lm::contextual_curr_fix(self.prev_word_lower.as_deref(), &final_word) {
                     if ctx_fixed != final_word {
+                        self.last_debug_note = format!("CTX:{}→{}", final_word, ctx_fixed);
                         final_word = ctx_fixed;
                         did_autocorrect = true;
                     }
@@ -1387,6 +1397,7 @@ impl CrispEngine {
             res.insert = committed_pair.clone();
             self.context_tail.push_str(&committed_pair);
             self.last_autocorrect_undo = Some((old_pair, committed_pair, false));
+            self.last_debug_note = format!("RETRO:{}→{}", old_prev, new_prev);
         } else if did_autocorrect {
             let orig_chars = orig.chars().count();
             for _ in 0..orig_chars {
@@ -1399,6 +1410,9 @@ impl CrispEngine {
             self.context_tail.push_str(&committed);
             let auto_shifted = self.active_initial_shift && !self.active_all_caps;
             self.last_autocorrect_undo = Some((orig.clone(), committed, auto_shifted));
+            if self.last_debug_note.is_empty() {
+                self.last_debug_note = format!("AUTO:{}→{}", orig, final_word);
+            }
         } else {
             res.insert.push(delim);
             self.context_tail.push(delim);
@@ -1659,7 +1673,16 @@ impl CrispEngine {
             Self::push_json_escaped_str(&mut s, &c.text);
             s.push('"');
         }
-        s.push_str("]}");
+        let posture_short = match self.calibrator.current_posture {
+            crate::calibration::HandPosture::TwoThumb => "2T",
+            crate::calibration::HandPosture::OneThumbRight => "1R",
+            crate::calibration::HandPosture::OneThumbLeft => "1L",
+        };
+        s.push_str("],\"posture\":\"");
+        s.push_str(posture_short);
+        s.push_str("\",\"debug_note\":\"");
+        Self::push_json_escaped_str(&mut s, &self.last_debug_note);
+        s.push_str("\"}");
         self.last_json_response = s;
         &self.last_json_response
     }
