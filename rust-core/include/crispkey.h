@@ -18,6 +18,12 @@ size_t crisp_engine_word_count(const CrispEngine* engine);
 void crisp_engine_set_number_row(CrispEngine* engine, bool enabled);
 void crisp_engine_set_autocorrect(CrispEngine* engine, bool enabled);
 void crisp_engine_set_swipe_enabled(CrispEngine* engine, bool enabled);
+void crisp_engine_set_research_flags(
+    CrispEngine* engine,
+    bool elliptical,
+    bool dynamic_targets,
+    bool retroactive_beam
+);
 void crisp_engine_set_one_handed(CrispEngine* engine, uint8_t mode);
 
 void crisp_engine_add_snippet(

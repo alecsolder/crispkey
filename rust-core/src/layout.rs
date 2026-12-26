@@ -285,6 +285,148 @@ impl KeyboardLayout {
     }
 
     /// Return top alphabetic key candidates and their 2D Gaussian log-probabilities for `(x, y)`,
+    /// using the Posture- & Travel-Aware Elliptical Touch Model (Hierarchical Spatial Backoff
+    /// + Rotational Dual Gaussian) when `calibrator` is provided.
+    pub fn spatial_alpha_distribution_elliptical(
+        &self,
+        x: f32,
+        y: f32,
+        calibrator: Option<&crate::calibration::ThumbCalibrator>,
+        prev_tap: Option<(f32, f32)>,
+    ) -> Vec<(char, f32)> {
+        let mut out = Vec::with_capacity(8);
+
+        for k in &self.keys {
+            if let KeyKind::Char(ch) = k.kind {
+                if ch.is_ascii_alphabetic() {
+                    let lo = ch.to_ascii_lowercase();
+                    let idx = (lo as u8 - b'a') as usize;
+                    let log_p = if let Some(cal) = calibrator {
+                        cal.elliptical_log_prob(idx, x, y, k.cx, k.cy, self.sigma_x, self.sigma_y, prev_tap)
+                    } else {
+                        let dx = x - k.cx;
+                        let dy = y - k.cy;
+                        -0.5 * (dx * dx / (self.sigma_x * self.sigma_x) + dy * dy / (self.sigma_y * self.sigma_y))
+                    };
+                    if log_p > -6.5 {
+                        out.push((lo, log_p));
+                    }
+                }
+            }
+        }
+
+        if out.is_empty() {
+            let mut best_ch = 'e';
+            let mut best_lp = f32::NEG_INFINITY;
+            for k in &self.keys {
+                if let KeyKind::Char(ch) = k.kind {
+                    if ch.is_ascii_alphabetic() {
+                        let lo = ch.to_ascii_lowercase();
+                        let idx = (lo as u8 - b'a') as usize;
+                        let log_p = if let Some(cal) = calibrator {
+                            cal.elliptical_log_prob(idx, x, y, k.cx, k.cy, self.sigma_x, self.sigma_y, prev_tap)
+                        } else {
+                            let dx = x - k.cx;
+                            let dy = y - k.cy;
+                            -0.5 * (dx * dx / (self.sigma_x * self.sigma_x) + dy * dy / (self.sigma_y * self.sigma_y))
+                        };
+                        if log_p > best_lp {
+                            best_lp = log_p;
+                            best_ch = lo;
+                        }
+                    }
+                }
+            }
+            out.push((best_ch, best_lp));
+        }
+
+        out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
+        out.truncate(6);
+        out
+    }
+
+    /// Anchored Dynamic "Invisible" Key-Target Resizing (Gunawardana, Paek & Meek, ACM IUI 2010):
+    /// Visually keys never move, and each key keeps a protected inner anchor core (58% W x 64% H)
+    /// so deliberate center taps always produce their exact letter. Outside the anchor core
+    /// (key edges and inter-key gaps), invisible hitboxes smoothly expand for the most probable
+    /// next letters from the active trie prefix so border taps land on the intended letter live!
+    pub fn resolve_anchored_dynamic_key(
+        &self,
+        x: f32,
+        y: f32,
+        prefix_lower: &str,
+        lexicon: &crate::lexicon::Lexicon,
+        calibrator: Option<&crate::calibration::ThumbCalibrator>,
+        prev_tap: Option<(f32, f32)>,
+    ) -> KeyCap {
+        let geom = *self.nearest_key(x, y);
+        // Only apply dynamic invisible target resizing to alphabetic keys (never hijack Space/Backspace/Shift/123)
+        let KeyKind::Char(geom_ch) = geom.kind else {
+            return geom;
+        };
+        if !geom_ch.is_ascii_alphabetic() {
+            return geom;
+        }
+
+        // Anchor protection: if the tap landed inside the inner anchor core of the key, NEVER warp it!
+        if (x - geom.cx).abs() <= geom.w * 0.29 && (y - geom.cy).abs() <= geom.h * 0.32 {
+            return geom;
+        }
+
+        // Look up the current active prefix node in the succinct trie (or root if starting a word)
+        let Some(prefix_node) = lexicon.walk_prefix(prefix_lower) else {
+            return geom;
+        };
+
+        let mut best_key = geom;
+        let mut best_score = f32::NEG_INFINITY;
+
+        for k in &self.keys {
+            let KeyKind::Char(ch) = k.kind else { continue };
+            if !ch.is_ascii_alphabetic() {
+                continue;
+            }
+            // Only consider keys physically close to the tap (adjacent edge/gap neighbors)
+            let dx_raw = x - k.cx;
+            let dy_raw = y - k.cy;
+            let dist = (dx_raw * dx_raw + dy_raw * dy_raw).sqrt();
+            if dist > 0.125 {
+                continue;
+            }
+
+            let lo = ch.to_ascii_lowercase();
+            let idx = (lo as u8 - b'a') as usize;
+            let spatial_lp = if let Some(cal) = calibrator {
+                cal.elliptical_log_prob(idx, x, y, k.cx, k.cy, self.sigma_x, self.sigma_y, prev_tap)
+            } else {
+                -0.5 * (dx_raw * dx_raw / (self.sigma_x * self.sigma_x)
+                    + dy_raw * dy_raw / (self.sigma_y * self.sigma_y))
+            };
+
+            let child = lexicon.child_at(prefix_node, idx);
+            let lm_prior = if child != 0 {
+                // High-frequency continuation in the trie gets a gentle invisible hitbox expansion!
+                let sub = lexicon.nodes[child].max_subtree_score;
+                let norm_sub = if sub.is_finite() { (sub + 4.0).clamp(0.0, 4.0) } else { 0.0 };
+                0.30 * norm_sub
+            } else {
+                // Dead-end letter (no English word starts with prefix + ch): shrink its gap territory
+                -1.35
+            };
+
+            // Slight preference for the geometric nearest key so ties don't jitter
+            let geom_tie = if lo == geom_ch.to_ascii_lowercase() { 0.18 } else { 0.0 };
+            let total = spatial_lp + lm_prior + geom_tie;
+            if total > best_score {
+                best_score = total;
+                best_key = *k;
+            }
+        }
+
+        best_key
+    }
+
+    /// Return top alphabetic key candidates and their 2D Gaussian log-probabilities for `(x, y)`,
     /// incorporating optional per-key learned thumb centroid offsets.
     pub fn spatial_alpha_distribution_calibrated(
         &self,

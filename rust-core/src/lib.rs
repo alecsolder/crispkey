@@ -1,5 +1,6 @@
 pub mod calibration;
 pub mod context;
+pub mod context_lm;
 pub mod corpus_words;
 pub mod decoder;
 pub mod dict_data;
@@ -313,6 +314,54 @@ mod tests {
         }
         vp2.tap_char_offset('?', 0.0, 0.0);
         assert_eq!(vp2.text(), "hello. world?");
+    }
+
+    #[test]
+    fn test_research_upgrades_elliptical_dynamic_targets_and_retroactive_beam() {
+        // 1. 2-word retroactive contextual beam: `were going ` -> `we're going `, `its fine ` -> `it's fine `,
+        //    `your welcome ` -> `you're welcome `, `more then ` -> `more than `
+        let mut vp = VirtualProxy::new(false);
+        for ch in "were going its fine your welcome more then ".chars() {
+            vp.tap_char_offset(ch, 0.0, 0.0);
+        }
+        assert_eq!(vp.text(), "we're going it's fine you're welcome more than ");
+
+        // Verify toggling retroactive_beam OFF preserves literal `were going `
+        let mut vp_off = VirtualProxy::new(false);
+        vp_off.engine.set_research_flags(true, true, false);
+        for ch in "were going ".chars() {
+            vp_off.tap_char_offset(ch, 0.0, 0.0);
+        }
+        assert_eq!(vp_off.text(), "were going ");
+
+        // 2. Anchored invisible dynamic key-target resizing:
+        //    After typing `th`, a tap landing in the exact midpoint gap between `e` and `w`
+        //    should resolve live to `e` (not `w`), while a dead-center tap on `w` stays `w`!
+        let mut vp_dyn = VirtualProxy::new(false);
+        vp_dyn.tap_char_offset('t', 0.0, 0.0);
+        vp_dyn.tap_char_offset('h', 0.0, 0.0);
+        let (ex, ey) = vp_dyn.engine.layout.key_center_for_char('e').unwrap();
+        let (wx, wy) = vp_dyn.engine.layout.key_center_for_char('w').unwrap();
+        // Tap slightly closer to `w`'s right edge (outside `w`'s inner anchor core) -> trie favors `e`!
+        let mid_x = wx * 0.54 + ex * 0.46;
+        let mid_y = (wy + ey) * 0.5;
+        vp_dyn.tap_xy(mid_x, mid_y, 0.01, false, 90);
+        assert_eq!(vp_dyn.text(), "the");
+
+        // Dead-center anchor tap on `w` after `th` must ALWAYS stay `w` (anchor protection!)
+        let mut vp_anch = VirtualProxy::new(false);
+        vp_anch.tap_char_offset('t', 0.0, 0.0);
+        vp_anch.tap_char_offset('h', 0.0, 0.0);
+        vp_anch.tap_xy(wx, wy, 0.0, false, 90);
+        assert_eq!(vp_anch.text(), "thw");
+
+        // 3. Posture & elliptical touch model smoke check (fast alternating taps -> TwoThumb)
+        let mut vp_ell = VirtualProxy::new(false);
+        for ch in "the quick brown fox ".chars() {
+            vp_ell.tap_char_offset(ch, 0.012, -0.010);
+        }
+        assert_eq!(vp_ell.engine.calibrator.current_posture, crate::calibration::HandPosture::TwoThumb);
+        assert_eq!(vp_ell.text(), "the quick brown fox ");
     }
 
     #[test]

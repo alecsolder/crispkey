@@ -67,6 +67,23 @@ pub unsafe extern "C" fn crisp_engine_set_swipe_enabled(engine: *mut CrispEngine
     }
 }
 
+/// Toggle the 3 research upgrades individually (elliptical touch model, anchored dynamic targets,
+/// and 2-word retroactive contextual beam decoding).
+///
+/// # Safety
+/// `engine` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn crisp_engine_set_research_flags(
+    engine: *mut CrispEngine,
+    elliptical: bool,
+    dynamic_targets: bool,
+    retroactive_beam: bool,
+) {
+    if let Some(eng) = engine.as_mut() {
+        eng.set_research_flags(elliptical, dynamic_targets, retroactive_beam);
+    }
+}
+
 /// # Safety
 /// `engine` must be valid (`mode`: 0 = Full, 1 = Left-Docked, 2 = Right-Docked).
 #[no_mangle]

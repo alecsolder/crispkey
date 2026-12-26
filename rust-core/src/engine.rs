@@ -12,6 +12,7 @@
 
 use crate::calibration::ThumbCalibrator;
 use crate::context::{ContextGuard, TypingContextMode};
+use crate::context_lm;
 use crate::decoder::{Candidate, Decoder};
 use crate::emoji_catalog::PaletteManager;
 use crate::layout::{KeyKind, KeyboardLayout, OneHandedMode, ShiftState};
@@ -55,6 +56,14 @@ struct LastCommittedWord {
     delim: String,
 }
 
+/// Top hypotheses of the immediately preceding committed word for 2-word retroactive beam decoding.
+#[derive(Clone, Debug)]
+struct PrevWordBeam {
+    committed: String,
+    delim: char,
+    hypotheses: Vec<(String, f32)>,
+}
+
 pub struct CrispEngine {
     pub layout: KeyboardLayout,
     pub lexicon: Lexicon,
@@ -64,6 +73,8 @@ pub struct CrispEngine {
     pub shift: ShiftState,
     pub autocorrect_enabled: bool,
     pub swipe_enabled: bool,
+    pub dynamic_targets_enabled: bool,
+    pub retroactive_beam_enabled: bool,
 
     active_raw: String,
     active_taps: Vec<(f32, f32)>,
@@ -79,6 +90,7 @@ pub struct CrispEngine {
     /// Stores `(original_raw, committed_replacement_with_delim, was_auto_sentence_shift)`
     last_autocorrect_undo: Option<(String, String, bool)>,
     last_committed_word: Option<LastCommittedWord>,
+    prev_beam: Option<PrevWordBeam>,
     just_swiped: Option<JustSwipedState>,
     last_space_ms: u64,
     last_shift_ms: u64,
@@ -100,6 +112,8 @@ impl CrispEngine {
             shift: ShiftState::Lower,
             autocorrect_enabled: true,
             swipe_enabled: true,
+            dynamic_targets_enabled: true,
+            retroactive_beam_enabled: true,
             active_raw: String::with_capacity(32),
             active_taps: Vec::with_capacity(32),
             active_initial_shift: true,
@@ -111,6 +125,7 @@ impl CrispEngine {
             context_tail: String::with_capacity(160),
             last_autocorrect_undo: None,
             last_committed_word: None,
+            prev_beam: None,
             just_swiped: None,
             last_space_ms: 0,
             last_shift_ms: 0,
@@ -397,6 +412,12 @@ impl CrispEngine {
         self.swipe_enabled = enabled;
     }
 
+    pub fn set_research_flags(&mut self, elliptical: bool, dynamic_targets: bool, retroactive_beam: bool) {
+        self.calibrator.elliptical_enabled = elliptical;
+        self.dynamic_targets_enabled = dynamic_targets;
+        self.retroactive_beam_enabled = retroactive_beam;
+    }
+
     pub fn set_one_handed(&mut self, mode: u8) {
         let m = match mode {
             1 => OneHandedMode::Left,
@@ -452,6 +473,7 @@ impl CrispEngine {
         self.active_taps.clear();
         self.candidates.clear();
         self.last_autocorrect_undo = None;
+        self.prev_beam = None;
         self.just_swiped = None;
         // Preserve `last_committed_word` if the text before cursor still ends with our current
         // cycled word + delimiter, so `textDidChange` echoes never break repeated `↻` taps!
@@ -617,7 +639,26 @@ impl CrispEngine {
 
         let x = x_down.clamp(0.0, 1.0);
         let y = y_down.clamp(0.0, 1.0);
-        let key = *self.layout.nearest_key(x, y);
+        self.calibrator.observe_tap_timing(x, timestamp_ms);
+
+        // Anchored Dynamic Invisible Key-Target Resizing (Gunawardana et al., ACM IUI 2010):
+        // Center taps inside the anchor core are untouched; edge/gap taps expand smoothly
+        // toward probable next letters in the active trie prefix.
+        let use_dynamic = self.dynamic_targets_enabled
+            && !self.layout.symbols_mode
+            && !is_long_press
+            && (self.active_raw.is_empty()
+                || (self.active_raw.chars().all(|c| c.is_ascii_alphabetic())
+                    && ContextGuard::classify(&self.context_tail, &self.active_raw) == TypingContextMode::NormalProse));
+        let key = if use_dynamic {
+            let pref_low: String = self.active_raw.chars().map(|c| c.to_ascii_lowercase()).collect();
+            let cal_opt = if self.calibrator.enabled { Some(&self.calibrator) } else { None };
+            let prev_tap = self.active_taps.last().copied();
+            self.layout
+                .resolve_anchored_dynamic_key(x, y, &pref_low, &self.lexicon, cal_opt, prev_tap)
+        } else {
+            *self.layout.nearest_key(x, y)
+        };
 
         let mut res = ActionResult {
             delete_back: 0,
@@ -1259,9 +1300,94 @@ impl CrispEngine {
                     did_autocorrect = true;
                 }
             }
+            // Context-aware current-word fix (e.g. `more then` -> `more than`)
+            if self.retroactive_beam_enabled {
+                if let Some(ctx_fixed) = context_lm::contextual_curr_fix(self.prev_word_lower.as_deref(), &final_word) {
+                    if ctx_fixed != final_word {
+                        final_word = ctx_fixed;
+                        did_autocorrect = true;
+                    }
+                }
+            }
         }
 
-        if did_autocorrect {
+        // 2-Word Retroactive Contextual Beam Decoding (VelociTap-inspired):
+        // Check if committing `final_word` unambiguously disambiguates the immediately preceding word!
+        let mut retro_prev_replacement: Option<(String, String)> = None;
+        if effective_auto && self.retroactive_beam_enabled && delim == ' ' {
+            if let Some(ref prev_b) = self.prev_beam {
+                let expected_tail = format!("{}{}{}", prev_b.committed, prev_b.delim, orig);
+                if prev_b.delim == ' ' && self.context_tail.ends_with(&expected_tail) {
+                    // 1. High-precision confusable rule (e.g. `were going` -> `we're going`, `its fine` -> `it's fine`)
+                    if let Some(fixed_prev) = context_lm::retroactive_prev_fix(&prev_b.committed, &final_word) {
+                        if fixed_prev != prev_b.committed {
+                            retro_prev_replacement = Some((prev_b.committed.clone(), fixed_prev));
+                        }
+                    } else if prev_b.hypotheses.len() >= 2 {
+                        // 2. Joint 2-word beam rescore over previous word's saved top-3 hypotheses
+                        let curr_low: String = final_word
+                            .chars()
+                            .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
+                            .map(|c| c.to_ascii_lowercase())
+                            .collect();
+                        let base_prev_low: String = prev_b
+                            .committed
+                            .chars()
+                            .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
+                            .map(|c| c.to_ascii_lowercase())
+                            .collect();
+                        let base_h1_score = prev_b
+                            .hypotheses
+                            .iter()
+                            .find(|(t, _)| t == &prev_b.committed)
+                            .map(|(_, s)| *s)
+                            .unwrap_or(0.0);
+                        let base_joint = base_h1_score
+                            + self.lexicon.bigram_boost(Some(&base_prev_low), &curr_low)
+                            + self.personal_lm.personal_boost(Some(&base_prev_low), &curr_low)
+                            + context_lm::beam_pair_bonus(&base_prev_low, &curr_low);
+
+                        let mut best_alt: Option<(String, f32)> = None;
+                        for (h1, h1_sc) in &prev_b.hypotheses {
+                            if h1 == &prev_b.committed {
+                                continue;
+                            }
+                            let h1_low: String = h1
+                                .chars()
+                                .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
+                                .map(|c| c.to_ascii_lowercase())
+                                .collect();
+                            let joint = *h1_sc
+                                + self.lexicon.bigram_boost(Some(&h1_low), &curr_low)
+                                + self.personal_lm.personal_boost(Some(&h1_low), &curr_low)
+                                + context_lm::beam_pair_bonus(&h1_low, &curr_low);
+                            if joint >= base_joint + 2.2 {
+                                if best_alt.as_ref().is_none_or(|(_, s)| joint > *s) {
+                                    best_alt = Some((h1.clone(), joint));
+                                }
+                            }
+                        }
+                        if let Some((best_h1, _)) = best_alt {
+                            retro_prev_replacement = Some((prev_b.committed.clone(), best_h1));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((old_prev, new_prev)) = retro_prev_replacement {
+            let del_total = old_prev.chars().count() + 1 + orig.chars().count();
+            for _ in 0..del_total {
+                self.context_tail.pop();
+            }
+            let old_pair = format!("{} {}", old_prev, orig);
+            let committed_pair = format!("{} {}{}", new_prev, final_word, delim);
+            self.record_history(&old_pair, &committed_pair);
+            res.delete_back = del_total;
+            res.insert = committed_pair.clone();
+            self.context_tail.push_str(&committed_pair);
+            self.last_autocorrect_undo = Some((old_pair, committed_pair, false));
+        } else if did_autocorrect {
             let orig_chars = orig.chars().count();
             for _ in 0..orig_chars {
                 self.context_tail.pop();
@@ -1278,6 +1404,33 @@ impl CrispEngine {
             self.context_tail.push(delim);
             self.last_autocorrect_undo = None;
         }
+
+        // Save top hypotheses of this word into `prev_beam` so the next word can retroactively disambiguate it
+        let mut beam_hyps: Vec<(String, f32)> = Vec::with_capacity(4);
+        let final_score = self
+            .candidates
+            .iter()
+            .find(|c| c.text == final_word)
+            .map(|c| c.score)
+            .unwrap_or(0.0);
+        beam_hyps.push((final_word.clone(), final_score));
+        for c in &self.candidates {
+            if beam_hyps.len() >= 3 {
+                break;
+            }
+            if !beam_hyps.iter().any(|(t, _)| t == &c.text) {
+                beam_hyps.push((c.text.clone(), c.score));
+            }
+        }
+        self.prev_beam = if delim == ' ' && !final_word.contains(' ') {
+            Some(PrevWordBeam {
+                committed: final_word.clone(),
+                delim,
+                hypotheses: beam_hyps,
+            })
+        } else {
+            None
+        };
 
         let last_alpha: String = final_word
             .split_whitespace()
@@ -1417,8 +1570,8 @@ impl CrispEngine {
             }];
             return;
         }
-        let offsets_opt = if self.calibrator.enabled {
-            Some(&self.calibrator.offsets)
+        let cal_opt = if self.calibrator.enabled {
+            Some(&self.calibrator)
         } else {
             None
         };
@@ -1427,7 +1580,7 @@ impl CrispEngine {
             &self.lexicon,
             &self.palette,
             &self.personal_lm,
-            offsets_opt,
+            cal_opt,
             &self.active_taps,
             &self.active_raw,
             self.active_initial_shift,

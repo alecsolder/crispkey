@@ -6,6 +6,7 @@
 //! 3. Catches adjacent thumb transpositions (`teh` -> `the`) and missed spaces (`inthe` / `inbthe` -> `in the`).
 //! 4. Preserves clean literal words and user-learned words without uninvited overrides.
 
+use crate::calibration::ThumbCalibrator;
 use crate::emoji_catalog::PaletteManager;
 use crate::layout::KeyboardLayout;
 use crate::lexicon::{Lexicon, NO_WORD};
@@ -35,7 +36,7 @@ impl Decoder {
         lexicon: &Lexicon,
         palette: &PaletteManager,
         personal_lm: &PersonalLM,
-        calib_offsets: Option<&[(f32, f32); 26]>,
+        calibrator: Option<&ThumbCalibrator>,
         taps: &[(f32, f32)],
         raw_typed: &str,
         initial_shifted: bool,
@@ -159,7 +160,8 @@ impl Decoder {
         let mut literal_spatial = 0.0_f32;
         for (i, &(tx, ty)) in taps.iter().enumerate() {
             let target_ch = raw_lower.as_bytes()[i] as char;
-            let dist = layout.spatial_alpha_distribution_calibrated(tx, ty, calib_offsets);
+            let prev_tap = if i > 0 { Some(taps[i - 1]) } else { None };
+            let dist = layout.spatial_alpha_distribution_elliptical(tx, ty, calibrator, prev_tap);
             let lp = dist
                 .iter()
                 .find(|&&(c, _)| c == target_ch)
@@ -226,9 +228,10 @@ impl Decoder {
         }];
         let mut next_beam: Vec<BeamState> = Vec::with_capacity(BEAM_WIDTH * 5);
 
-        for &(tx, ty) in taps {
+        for (step_idx, &(tx, ty)) in taps.iter().enumerate() {
             next_beam.clear();
-            let key_probs = layout.spatial_alpha_distribution_calibrated(tx, ty, calib_offsets);
+            let prev_tap = if step_idx > 0 { Some(taps[step_idx - 1]) } else { None };
+            let key_probs = layout.spatial_alpha_distribution_elliptical(tx, ty, calibrator, prev_tap);
             for st in &beam {
                 for &(ch, lp) in &key_probs {
                     let c_idx = (ch as u8 - b'a') as usize;

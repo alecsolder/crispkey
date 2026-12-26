@@ -118,6 +118,15 @@ final class KeyboardViewController: UIInputViewController {
     private var dictShowAllMode: Bool = false
     private var dictFetchOffset: Int = 0
     private var dictPrefsLoaded: Bool = false
+    private let dictModeSeg = UISegmentedControl(items: ["My Words", "Lab"])
+    private let labPanelView = UIStackView()
+    private let labEllipticalSwitch = UISwitch()
+    private let labDynamicTargetsSwitch = UISwitch()
+    private let labRetroBeamSwitch = UISwitch()
+    private var labRowLabels: [UILabel] = []
+    private var featEllipticalEnabled = true
+    private var featDynamicTargetsEnabled = true
+    private var featRetroBeamEnabled = true
 
     // Real-world miss & key-offset telemetry (skips secure/password fields, syncs to Mac Typing Lab)
     private static let telemetryEndpoint = URL(string: "https://vanessas-imac.tail481d58.ts.net/sites/open/typing/api/keyboard-events")!
@@ -244,6 +253,17 @@ final class KeyboardViewController: UIInputViewController {
         userLearnedWords = ud.stringArray(forKey: "crisp_userLearnedWords") ?? []
         blockedWords = Set(ud.stringArray(forKey: "crisp_blockedWords") ?? [])
         neverAskWords = Set(ud.stringArray(forKey: "crisp_neverAskWords") ?? [])
+        featEllipticalEnabled = ud.object(forKey: "crisp_feat_elliptical") as? Bool ?? true
+        featDynamicTargetsEnabled = ud.object(forKey: "crisp_feat_dynamic_targets") as? Bool ?? true
+        featRetroBeamEnabled = ud.object(forKey: "crisp_feat_retroactive_beam") as? Bool ?? true
+        engine.setResearchFlags(
+            elliptical: featEllipticalEnabled,
+            dynamicTargets: featDynamicTargetsEnabled,
+            retroactiveBeam: featRetroBeamEnabled
+        )
+        labEllipticalSwitch.isOn = featEllipticalEnabled
+        labDynamicTargetsSwitch.isOn = featDynamicTargetsEnabled
+        labRetroBeamSwitch.isOn = featRetroBeamEnabled
         if !dictPrefsLoaded {
             dictPrefsLoaded = true
             for w in userLearnedWords {
@@ -755,10 +775,12 @@ final class KeyboardViewController: UIInputViewController {
         topBar.translatesAutoresizingMaskIntoConstraints = false
         dictReviewDrawer.addSubview(topBar)
 
-        dictScopeButton.setTitle("My Words", for: .normal)
-        dictScopeButton.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .semibold)
-        dictScopeButton.isUserInteractionEnabled = false
-        topBar.addArrangedSubview(dictScopeButton)
+        dictModeSeg.selectedSegmentIndex = 0
+        dictModeSeg.addAction(UIAction { [weak self] _ in
+            self?.fireSelectionHaptic()
+            self?.updateDictDrawerTab()
+        }, for: .valueChanged)
+        topBar.addArrangedSubview(dictModeSeg)
 
         dictCountLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
         dictCountLabel.textAlignment = .center
@@ -771,6 +793,62 @@ final class KeyboardViewController: UIInputViewController {
             self?.closeDictReviewDrawer()
         }, for: .touchUpInside)
         topBar.addArrangedSubview(doneBtn)
+
+        // Research Lab toggle panel (visible when "Lab" tab selected)
+        labPanelView.axis = .vertical
+        labPanelView.spacing = 10
+        labPanelView.isHidden = true
+        labPanelView.translatesAutoresizingMaskIntoConstraints = false
+        dictReviewDrawer.addSubview(labPanelView)
+
+        let labItems: [(String, String, UISwitch, () -> Void)] = [
+            ("Elliptical Touch Model", "Posture + travel-direction covariance", labEllipticalSwitch, { [weak self] in
+                guard let self = self else { return }
+                self.featEllipticalEnabled = self.labEllipticalSwitch.isOn
+                self.applyResearchFlags()
+            }),
+            ("Invisible Target Resizing", "Anchored next-letter gap expansion", labDynamicTargetsSwitch, { [weak self] in
+                guard let self = self else { return }
+                self.featDynamicTargetsEnabled = self.labDynamicTargetsSwitch.isOn
+                self.applyResearchFlags()
+            }),
+            ("2-Word Context Beam", "Retroactive we're / it's / you're / than", labRetroBeamSwitch, { [weak self] in
+                guard let self = self else { return }
+                self.featRetroBeamEnabled = self.labRetroBeamSwitch.isOn
+                self.applyResearchFlags()
+            }),
+        ]
+        labRowLabels.removeAll()
+        for (title, sub, sw, handler) in labItems {
+            let row = UIStackView()
+            row.axis = .horizontal
+            row.alignment = .center
+            row.spacing = 8
+
+            let txtStack = UIStackView()
+            txtStack.axis = .vertical
+            txtStack.spacing = 1
+
+            let tLbl = UILabel()
+            tLbl.text = title
+            tLbl.font = .systemFont(ofSize: 14, weight: .semibold)
+            labRowLabels.append(tLbl)
+            txtStack.addArrangedSubview(tLbl)
+
+            let sLbl = UILabel()
+            sLbl.text = sub
+            sLbl.font = .systemFont(ofSize: 11.5, weight: .regular)
+            sLbl.textColor = .secondaryLabel
+            txtStack.addArrangedSubview(sLbl)
+
+            sw.isOn = true
+            sw.transform = CGAffineTransform(scaleX: 0.85, y: 0.85)
+            sw.addAction(UIAction { _ in handler() }, for: .valueChanged)
+
+            row.addArrangedSubview(txtStack)
+            row.addArrangedSubview(sw)
+            labPanelView.addArrangedSubview(row)
+        }
 
         dictCardView.layer.cornerRadius = 16
         dictCardView.layer.cornerCurve = .continuous
@@ -878,7 +956,47 @@ final class KeyboardViewController: UIInputViewController {
             actionsBar.trailingAnchor.constraint(equalTo: dictReviewDrawer.trailingAnchor, constant: -12),
             actionsBar.bottomAnchor.constraint(equalTo: dictReviewDrawer.bottomAnchor, constant: -6),
             actionsBar.heightAnchor.constraint(equalToConstant: 36),
+
+            labPanelView.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 12),
+            labPanelView.leadingAnchor.constraint(equalTo: dictReviewDrawer.leadingAnchor, constant: 16),
+            labPanelView.trailingAnchor.constraint(equalTo: dictReviewDrawer.trailingAnchor, constant: -16),
         ])
+    }
+
+    private func applyResearchFlags() {
+        fireSelectionHaptic()
+        let ud = UserDefaults.standard
+        ud.set(featEllipticalEnabled, forKey: "crisp_feat_elliptical")
+        ud.set(featDynamicTargetsEnabled, forKey: "crisp_feat_dynamic_targets")
+        ud.set(featRetroBeamEnabled, forKey: "crisp_feat_retroactive_beam")
+        engine.setResearchFlags(
+            elliptical: featEllipticalEnabled,
+            dynamicTargets: featDynamicTargetsEnabled,
+            retroactiveBeam: featRetroBeamEnabled
+        )
+    }
+
+    private func updateDictDrawerTab() {
+        let isLab = (dictModeSeg.selectedSegmentIndex == 1)
+        let isLight = resolvedTheme() == .light
+        for lbl in labRowLabels {
+            lbl.textColor = isLight ? .black : .white
+        }
+        labPanelView.isHidden = !isLab
+        dictCountLabel.isHidden = isLab
+        for sub in dictReviewDrawer.subviews where sub !== labPanelView && sub !== dictReviewDrawer.subviews.first {
+            if sub === dictCardView || sub === dictEmptyLabel {
+                // handled below
+            } else {
+                sub.isHidden = isLab
+            }
+        }
+        if isLab {
+            dictCardView.isHidden = true
+            dictEmptyLabel.isHidden = true
+        } else {
+            renderCurrentDictCard()
+        }
     }
 
     private enum DictSwipeDecision {
@@ -893,6 +1011,7 @@ final class KeyboardViewController: UIInputViewController {
         keyCanvas.isHidden = true
         dictReviewDrawer.isHidden = false
         reloadDictDeck()
+        updateDictDrawerTab()
     }
 
     private func closeDictReviewDrawer() {

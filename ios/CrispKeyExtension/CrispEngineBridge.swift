@@ -75,6 +75,11 @@ final class CrispEngineBridge {
         crisp_engine_set_swipe_enabled(ptr, enabled)
     }
 
+    func setResearchFlags(elliptical: Bool, dynamicTargets: Bool, retroactiveBeam: Bool) {
+        guard let ptr = raw else { return }
+        crisp_engine_set_research_flags(ptr, elliptical, dynamicTargets, retroactiveBeam)
+    }
+
     func setOneHanded(_ mode: Int) {
         guard let ptr = raw else { return }
         crisp_engine_set_one_handed(ptr, UInt8(clamping: mode))
