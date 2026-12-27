@@ -362,6 +362,22 @@ mod tests {
         }
         assert_eq!(vp_ell.engine.calibrator.current_posture, crate::calibration::HandPosture::TwoThumb);
         assert_eq!(vp_ell.text(), "the quick brown fox ");
+
+        // 4. Regression guard: retroactive beam must NEVER revert an autocorrected word back to an OOV typo
+        //    (e.g. `enojis for ` -> `emojis for `) and must NEVER corrupt a 1-tap undone word (`ynab ` + bksp + `sguff ` -> `ynab stuff `).
+        let mut vp_reg = VirtualProxy::new(false);
+        for ch in "the enojis for ".chars() {
+            vp_reg.tap_char_offset(ch, 0.0, 0.0);
+        }
+        assert_eq!(vp_reg.text(), "the emojis for ");
+        for ch in "ynab ".chars() {
+            vp_reg.tap_char_offset(ch, 0.0, 0.0);
+        }
+        vp_reg.tap_backspace();
+        for ch in "sguff ".chars() {
+            vp_reg.tap_char_offset(ch, 0.0, 0.0);
+        }
+        assert_eq!(vp_reg.text(), "the emojis for ynab stuff ");
     }
 
     #[test]

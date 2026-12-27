@@ -763,9 +763,12 @@ impl CrispEngine {
                     res.delete_back = del_chars;
                     res.insert = format!("{}{}", orig_raw, delim);
                     self.context_tail.push_str(&res.insert);
+                    self.prev_beam = None;
                     self.prev_word_lower = Some(orig_raw.to_ascii_lowercase());
                     return self.write_action_json(res);
                 }
+
+                self.prev_beam = None;
 
                 if !self.active_raw.is_empty() {
                     self.active_raw.pop();
@@ -1327,14 +1330,29 @@ impl CrispEngine {
         if effective_auto && self.retroactive_beam_enabled && delim == ' ' {
             if let Some(ref prev_b) = self.prev_beam {
                 let expected_tail = format!("{}{}{}", prev_b.committed, prev_b.delim, orig);
-                if prev_b.delim == ' ' && self.context_tail.ends_with(&expected_tail) {
+                let tail_matches_on_boundary = prev_b.delim == ' '
+                    && self.context_tail.ends_with(&expected_tail)
+                    && self
+                        .context_tail
+                        .len()
+                        .checked_sub(expected_tail.len())
+                        .is_some_and(|prefix_len| {
+                            prefix_len == 0
+                                || self.context_tail[..prefix_len]
+                                    .chars()
+                                    .last()
+                                    .is_some_and(|c| c.is_whitespace())
+                        });
+                if tail_matches_on_boundary {
                     // 1. High-precision confusable rule (e.g. `were going` -> `we're going`, `its fine` -> `it's fine`)
                     if let Some(fixed_prev) = context_lm::retroactive_prev_fix(&prev_b.committed, &final_word) {
                         if fixed_prev != prev_b.committed {
                             retro_prev_replacement = Some((prev_b.committed.clone(), fixed_prev));
                         }
                     } else if prev_b.hypotheses.len() >= 2 {
-                        // 2. Joint 2-word beam rescore over previous word's saved top-3 hypotheses
+                        // 2. Joint 2-word beam rescore over previous word's saved dictionary hypotheses.
+                        // Strictly requires a genuine contextual boost (bigram/personal-LM/pair bonus)
+                        // and NEVER reverts a dictionary word back to an OOV literal typo!
                         let curr_low: String = final_word
                             .chars()
                             .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
@@ -1346,20 +1364,28 @@ impl CrispEngine {
                             .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
                             .map(|c| c.to_ascii_lowercase())
                             .collect();
+                        let base_ctx = self.lexicon.bigram_boost(Some(&base_prev_low), &curr_low)
+                            + self.personal_lm.personal_boost(Some(&base_prev_low), &curr_low)
+                            + context_lm::beam_pair_bonus(&base_prev_low, &curr_low);
                         let base_h1_score = prev_b
                             .hypotheses
                             .iter()
                             .find(|(t, _)| t == &prev_b.committed)
                             .map(|(_, s)| *s)
                             .unwrap_or(0.0);
-                        let base_joint = base_h1_score
-                            + self.lexicon.bigram_boost(Some(&base_prev_low), &curr_low)
-                            + self.personal_lm.personal_boost(Some(&base_prev_low), &curr_low)
-                            + context_lm::beam_pair_bonus(&base_prev_low, &curr_low);
+                        let base_joint = base_h1_score + base_ctx;
 
                         let mut best_alt: Option<(String, f32)> = None;
                         for (h1, h1_sc) in &prev_b.hypotheses {
                             if h1 == &prev_b.committed {
+                                continue;
+                            }
+                            let h1_alpha: String = h1
+                                .chars()
+                                .filter(|c| c.is_ascii_alphabetic())
+                                .map(|c| c.to_ascii_lowercase())
+                                .collect();
+                            if self.lexicon.exact_word_id(&h1_alpha).is_none() {
                                 continue;
                             }
                             let h1_low: String = h1
@@ -1367,11 +1393,15 @@ impl CrispEngine {
                                 .filter(|c| c.is_ascii_alphabetic() || *c == '\'')
                                 .map(|c| c.to_ascii_lowercase())
                                 .collect();
-                            let joint = *h1_sc
-                                + self.lexicon.bigram_boost(Some(&h1_low), &curr_low)
+                            let alt_ctx = self.lexicon.bigram_boost(Some(&h1_low), &curr_low)
                                 + self.personal_lm.personal_boost(Some(&h1_low), &curr_low)
                                 + context_lm::beam_pair_bonus(&h1_low, &curr_low);
-                            if joint >= base_joint + 2.2 {
+                            // Require strong positive contextual evidence for (h1, curr) over (committed, curr)
+                            if alt_ctx < base_ctx + 1.5 {
+                                continue;
+                            }
+                            let joint = *h1_sc + alt_ctx;
+                            if joint >= base_joint + 1.5 {
                                 if best_alt.as_ref().is_none_or(|(_, s)| joint > *s) {
                                     best_alt = Some((h1.clone(), joint));
                                 }
@@ -1419,7 +1449,7 @@ impl CrispEngine {
             self.last_autocorrect_undo = None;
         }
 
-        // Save top hypotheses of this word into `prev_beam` so the next word can retroactively disambiguate it
+        // Save only dictionary-backed hypotheses into `prev_beam` so OOV literals never revert valid fixes
         let mut beam_hyps: Vec<(String, f32)> = Vec::with_capacity(4);
         let final_score = self
             .candidates
@@ -1432,7 +1462,7 @@ impl CrispEngine {
             if beam_hyps.len() >= 3 {
                 break;
             }
-            if !beam_hyps.iter().any(|(t, _)| t == &c.text) {
+            if !c.is_literal && !beam_hyps.iter().any(|(t, _)| t == &c.text) {
                 beam_hyps.push((c.text.clone(), c.score));
             }
         }
