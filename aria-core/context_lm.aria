@@ -1,0 +1,164 @@
+// 2-Word Retroactive Contextual Beam Rescorer (inspired by VelociTap, Vertanen et al., CHI 2015).
+// Disambiguates high-frequency confusable pairs (`were going` -> `we're going`, `its fine` -> `it's fine`,
+// `your welcome` -> `you're welcome`, `well see` -> `we'll see`, `more then` -> `more than`, etc.).
+
+#[derive(Copy, Clone)]
+struct RetroRule {
+    from: &static str,
+    to: &static str,
+    followers: &static str,
+}
+
+const RETRO_RULES: [RetroRule; 14] = [
+    RetroRule {
+        from: "were",
+        to: "we're",
+        followers: "going gonna not getting having doing trying making taking working looking waiting coming leaving using playing watching eating talking thinking wondering hoping planning heading running walking driving staying living moving starting finishing building fixing testing checking meeting seeing feeling being back here there good fine ready almost about still done set close late early supposed able definitely probably totally literally actually currently already so very really",
+    },
+    RetroRule {
+        from: "its",
+        to: "it's",
+        followers: "not a an the so very really pretty super just been going gonna fine good great okay ok nice cool weird crazy hard easy fun bad true false like about almost already still always never probably definitely actually literally basically honestly mostly only even too working broken busted done ready here there over up out off my your our their his her more less better worse best worst worth possible impossible important amazing awesome annoying confusing funny sad wild insane totally completely way getting looking feeling happening coming taking making being all",
+    },
+    RetroRule {
+        from: "it's",
+        to: "its",
+        followers: "own name size color height width value type state frame bounds center edge body head tail place position purpose role fault contents content data shape form power speed rate limit users",
+    },
+    RetroRule {
+        from: "well",
+        to: "we'll",
+        followers: "see be get go do have make take try find figure know talk meet check look fix build test send bring grab eat head leave start finish work play watch call text need want keep use probably definitely",
+    },
+    RetroRule {
+        from: "hell",
+        to: "he'll",
+        followers: "be get go do have make take try come know tell say ask see need want probably definitely never",
+    },
+    RetroRule {
+        from: "shell",
+        to: "she'll",
+        followers: "be get go do have make take try come know tell say ask see need want probably definitely never",
+    },
+    RetroRule {
+        from: "id",
+        to: "I'd",
+        followers: "like love rather prefer hate want need be have do say think guess bet hope wish imagine suggest recommend probably definitely honestly actually totally really never",
+    },
+    RetroRule {
+        from: "ill",
+        to: "I'll",
+        followers: "be get go do have make take try check look fix send bring grab come head leave start finish work call text tell ask see let give put keep use just probably definitely never",
+    },
+    RetroRule {
+        from: "your",
+        to: "you're",
+        followers: "welcome right wrong good fine great awesome amazing funny crazy wild not going gonna doing getting having making taking trying working looking coming leaving being so very really just still always never already almost about supposed able done ready here there the a an",
+    },
+    RetroRule {
+        from: "you're",
+        to: "your",
+        followers: "phone house home car dog cat friend friends family mom dad work job name place room way life time stuff things hands eyes head mind plan idea team app site code keyboard laptop computer mac iphone email message messages number address account password turn fault own",
+    },
+    RetroRule {
+        from: "there",
+        to: "they're",
+        followers: "going gonna not getting having doing trying making taking working looking waiting coming leaving playing watching eating talking thinking building fixing so very really both good fine ready done supposed able",
+    },
+    RetroRule {
+        from: "there",
+        to: "their",
+        followers: "own house home car dog cat friend friends family work job name place room way life time stuff things hands eyes head mind plan idea team app site code phone",
+    },
+    RetroRule {
+        from: "their",
+        to: "there",
+        followers: "is are was were will would should could might may has",
+    },
+    RetroRule {
+        from: "to",
+        to: "too",
+        followers: "much many bad big small tall short fast slow hard easy late early hot cold loud quiet far high low long wide heavy light bright dark crazy weird tired busy hungry sick old young soon close expensive cheap noisy slowly",
+    },
+];
+
+const PREV_COMPARATIVES: &str = "more less better worse faster slower bigger smaller higher lower longer shorter older newer earlier later rather other wider taller closer further farther harder easier stronger weaker nicer";
+
+fn word_list_contains(list: &str, needle_lower: &str) -> bool {
+    let mut it = list.split_whitespace();
+    while let Some(w) = it.next() {
+        if w == needle_lower {
+            return true;
+        }
+    }
+    false
+}
+
+fn preserve_initial_case(orig: &str, target: &str, alloc: Alloc) -> String {
+    if target.starts_with("I'") {
+        return String::from(target, alloc);
+    }
+    let ob = orig.as_bytes();
+    let first_upper = !ob.is_empty() && ob[0] >= b'A' && ob[0] <= b'Z';
+    let mut all_upper = ob.len() > 1;
+    let mut has_alpha = false;
+    for i in 0..ob.len() {
+        let b = ob[i];
+        if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') {
+            has_alpha = true;
+            if b >= b'a' && b <= b'z' {
+                all_upper = false;
+            }
+        }
+    }
+    if all_upper && has_alpha {
+        let mut s = String::from(target, alloc);
+        s.make_ascii_uppercase();
+        return s;
+    }
+    if first_upper {
+        let tb = target.as_bytes();
+        if !tb.is_empty() && tb[0] >= b'a' && tb[0] <= b'z' {
+            let mut s = String::with_capacity(tb.len(), alloc);
+            s.push((tb[0] - 32) as char);
+            s.push_str(&target[1..tb.len()]);
+            return s;
+        }
+    }
+    String::from(target, alloc)
+}
+
+pub fn retroactive_prev_fix(prev_word: &str, curr_word: &str, alloc: Alloc) -> Option<String> {
+    let prev_low = prev_word.to_ascii_lowercase(alloc);
+    let curr_low = curr_word.to_ascii_lowercase(alloc);
+    for i in 0..RETRO_RULES.len() {
+        let r = RETRO_RULES[i];
+        if prev_low.as_str() == r.from && word_list_contains(r.followers, curr_low.as_str()) {
+            return Some(preserve_initial_case(prev_word, r.to, alloc));
+        }
+    }
+    None
+}
+
+pub fn contextual_curr_fix(prev_word: Option<&str>, curr_word: &str, alloc: Alloc) -> Option<String> {
+    let Some(prev) = prev_word else { return None; };
+    let prev_low = prev.to_ascii_lowercase(alloc);
+    let curr_low = curr_word.to_ascii_lowercase(alloc);
+    if curr_low.as_str() == "then" && word_list_contains(PREV_COMPARATIVES, prev_low.as_str()) {
+        return Some(preserve_initial_case(curr_word, "than", alloc));
+    }
+    None
+}
+
+pub fn beam_pair_bonus(h1_lower: &str, h2_lower: &str) -> f32 {
+    for i in 0..RETRO_RULES.len() {
+        let r = RETRO_RULES[i];
+        if h1_lower.eq_ignore_ascii_case(r.to) && word_list_contains(r.followers, h2_lower) {
+            return 2.4;
+        }
+    }
+    if h2_lower == "than" && word_list_contains(PREV_COMPARATIVES, h1_lower) {
+        return 2.2;
+    }
+    0.0
+}

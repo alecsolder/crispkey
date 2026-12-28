@@ -1,0 +1,2241 @@
+//! CrispKey Core Engine in Aria (Build 37+)
+//! Clean, zero-slop stateful keyboard engine + C-ABI FFI for iOS UIInputViewController.
+
+use calibration::{HandPosture, ThumbCalibrator};
+use context::{TypingContextMode, classify_context};
+use context_lm;
+use decoder::{Candidate, decode};
+use layout::{KeyCap, KeyKind, KeyboardLayout, ShiftState};
+use lexicon::Lexicon;
+use personal_lm::PersonalLM;
+use swipe::decode_swipe;
+
+#[repr(C)]
+pub struct CrispBytes {
+    pub ptr: Ptr<u8>,
+    pub len: usize,
+}
+
+pub struct ActionResult {
+    pub delete_back: usize,
+    pub insert: String,
+    pub cursor_delta: i32,
+    pub trigger_globe: bool,
+    pub layout_changed: bool,
+}
+
+struct JustSwipedState {
+    inserted_total_chars: usize,
+    word_chars: usize,
+    had_leading_space: bool,
+}
+
+struct LastCommittedWord {
+    alternatives: Vec<String>,
+    current_idx: usize,
+    delim: String,
+}
+
+struct PrevWordBeam {
+    committed: String,
+    delim: char,
+    hypotheses: Vec<(String, f32)>,
+}
+
+pub struct CrispEngine {
+    alloc: Alloc,
+    pub layout: KeyboardLayout,
+    pub lexicon: Lexicon,
+    pub personal_lm: PersonalLM,
+    pub calibrator: ThumbCalibrator,
+    pub shift: ShiftState,
+    pub autocorrect_enabled: bool,
+    pub swipe_enabled: bool,
+    pub dynamic_targets_enabled: bool,
+    pub retroactive_beam_enabled: bool,
+
+    active_raw: String,
+    active_taps: Vec<(f32, f32)>,
+    active_initial_shift: bool,
+    active_all_caps: bool,
+    candidates: Vec<Candidate>,
+    showing_next_word_preds: bool,
+
+    prev2_word_lower: Option<String>,
+    prev_word_lower: Option<String>,
+    context_tail: String,
+
+    /// (original_raw, committed_replacement_with_delim, was_auto_sentence_shift)
+    last_autocorrect_undo: Option<(String, String, bool)>,
+    last_committed_word: Option<LastCommittedWord>,
+    prev_beam: Option<PrevWordBeam>,
+    just_swiped: Option<JustSwipedState>,
+    last_space_ms: u64,
+    last_shift_ms: u64,
+    trackpad_accum: f32,
+
+    last_debug_note: String,
+    pub last_json_response: String,
+}
+
+fn is_ascii_alpha(c: char) -> bool {
+    let u = c as u32;
+    (u >= 65 && u <= 90) || (u >= 97 && u <= 122)
+}
+
+fn is_ascii_alnum(c: char) -> bool {
+    let u = c as u32;
+    (u >= 48 && u <= 57) || (u >= 65 && u <= 90) || (u >= 97 && u <= 122)
+}
+
+fn is_ascii_upper(c: char) -> bool {
+    let u = c as u32;
+    u >= 65 && u <= 90
+}
+
+fn is_ascii_lower(c: char) -> bool {
+    let u = c as u32;
+    u >= 97 && u <= 122
+}
+
+fn to_ascii_lower(c: char) -> char {
+    let u = c as u32;
+    if u >= 65 && u <= 90 {
+        char::from_u32(u + 32).unwrap_or(c)
+    } else {
+        c
+    }
+}
+
+fn to_ascii_upper(c: char) -> char {
+    let u = c as u32;
+    if u >= 97 && u <= 122 {
+        char::from_u32(u - 32).unwrap_or(c)
+    } else {
+        c
+    }
+}
+
+fn is_ws(c: char) -> bool {
+    c == ' ' || c == '\n' || c == '\r' || c == '\t'
+}
+
+fn f32_is_finite(v: f32) -> bool {
+    // NaN fails v == v; +/-inf fails subtraction check.
+    v == v && (v - v) == 0.0
+}
+
+fn f32_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn str_char_count(s: &str) -> usize {
+    let mut n: usize = 0;
+    for _ in s.chars() {
+        n += 1;
+    }
+    n
+}
+
+fn str_last_char(s: &str) -> Option<char> {
+    let mut last: Option<char> = None;
+    for c in s.chars() {
+        last = Some(c);
+    }
+    last
+}
+
+fn str_pop_char(s: &mut String) {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    let mut i = bytes.len() - 1;
+    while i > 0 && (bytes[i] & 0xC0) == 0x80 {
+        i -= 1;
+    }
+    s.truncate(i);
+}
+
+fn str_pop_chars(s: &mut String, count: usize) {
+    let mut k: usize = 0;
+    while k < count {
+        str_pop_char(s);
+        k += 1;
+    }
+}
+
+fn alpha_lower_only(s: &str, alloc: Alloc) -> String {
+    let mut out = String::with_capacity(s.len(), alloc);
+    for c in s.chars() {
+        if is_ascii_alpha(c) {
+            out.push(to_ascii_lower(c));
+        }
+    }
+    out
+}
+
+fn alpha_apos_lower(s: &str, alloc: Alloc) -> String {
+    let mut out = String::with_capacity(s.len(), alloc);
+    for c in s.chars() {
+        if is_ascii_alpha(c) || c == '\'' {
+            out.push(to_ascii_lower(c));
+        }
+    }
+    out
+}
+
+fn last_ws_token(s: &str) -> &str {
+    let mut last = "";
+    for tok in s.split_whitespace() {
+        last = tok;
+    }
+    last
+}
+
+fn push_json_escaped_char(out: &mut String, ch: char) {
+    if ch == '"' {
+        out.push_str("\\\"");
+    } else if ch == '\\' {
+        out.push_str("\\\\");
+    } else if ch == '\n' {
+        out.push_str("\\n");
+    } else if ch == '\r' {
+        out.push_str("\\r");
+    } else if ch == '\t' {
+        out.push_str("\\t");
+    } else if (ch as u32) < 0x20 {
+        out.push(' ');
+    } else {
+        out.push(ch);
+    }
+}
+
+fn push_json_escaped_str(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        push_json_escaped_char(out, ch);
+    }
+}
+
+fn push_usize_dec(out: &mut String, v: usize, alloc: Alloc) {
+    let s = format!(alloc, "{}", v);
+    out.push_str(s.as_str());
+}
+
+fn push_i32_dec(out: &mut String, v: i32, alloc: Alloc) {
+    let s = format!(alloc, "{}", v);
+    out.push_str(s.as_str());
+}
+
+fn push_f32_4(out: &mut String, v: f32, alloc: Alloc) {
+    let scaled = (v * 10000.0 + if v >= 0.0 { 0.5 } else { -0.5 }) as i64;
+    let neg = scaled < 0;
+    let abs_s = if neg { -scaled } else { scaled };
+    let whole = abs_s / 10000;
+    let frac = abs_s % 10000;
+    if neg {
+        out.push('-');
+    }
+    let w_str = format!(alloc, "{}", whole);
+    out.push_str(w_str.as_str());
+    out.push('.');
+    let d3 = (frac / 1000) % 10;
+    let d2 = (frac / 100) % 10;
+    let d1 = (frac / 10) % 10;
+    let d0 = frac % 10;
+    out.push(char::from_u32(48 + d3 as u32).unwrap_or('0'));
+    out.push(char::from_u32(48 + d2 as u32).unwrap_or('0'));
+    out.push(char::from_u32(48 + d1 as u32).unwrap_or('0'));
+    out.push(char::from_u32(48 + d0 as u32).unwrap_or('0'));
+}
+
+fn cycle_word_case(word: &str, alloc: Alloc) -> (String, ShiftState) {
+    let mut has_alpha = false;
+    let mut all_lower = true;
+    let mut all_upper = true;
+    let mut alpha_count: usize = 0;
+    for c in word.chars() {
+        if is_ascii_alpha(c) {
+            has_alpha = true;
+            alpha_count += 1;
+            if !is_ascii_lower(c) {
+                all_lower = false;
+            }
+            if !is_ascii_upper(c) {
+                all_upper = false;
+            }
+        }
+    }
+    if !has_alpha {
+        return (String::from(word, alloc), ShiftState::Lower);
+    }
+    let is_all_upper = all_upper && alpha_count > 1;
+    if all_lower {
+        let mut out = String::with_capacity(word.len(), alloc);
+        let mut first = true;
+        for c in word.chars() {
+            if first {
+                out.push(to_ascii_upper(c));
+                first = false;
+            } else {
+                out.push(to_ascii_lower(c));
+            }
+        }
+        (out, ShiftState::ShiftOnce)
+    } else if !is_all_upper {
+        let mut out = String::with_capacity(word.len(), alloc);
+        for c in word.chars() {
+            out.push(to_ascii_upper(c));
+        }
+        (out, ShiftState::CapsLock)
+    } else {
+        let mut out = String::with_capacity(word.len(), alloc);
+        for c in word.chars() {
+            out.push(to_ascii_lower(c));
+        }
+        (out, ShiftState::Lower)
+    }
+}
+
+fn extract_last_completed_word(tail: &str, alloc: Alloc) -> Option<String> {
+    let mut last_word = String::new(alloc);
+    let mut cur = String::new(alloc);
+    for c in tail.chars() {
+        if is_ascii_alpha(c) || c == '\'' {
+            if is_ascii_alpha(c) {
+                cur.push(to_ascii_lower(c));
+            }
+        } else if !cur.is_empty() {
+            last_word = cur;
+            cur = String::new(alloc);
+        }
+    }
+    if !cur.is_empty() {
+        last_word = cur;
+    }
+    if last_word.is_empty() {
+        None
+    } else {
+        Some(last_word)
+    }
+}
+
+fn str_has_alpha(s: &str) -> bool {
+    for c in s.chars() {
+        if is_ascii_alpha(c) {
+            return true;
+        }
+    }
+    false
+}
+
+fn str_all_alpha(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    for c in s.chars() {
+        if !is_ascii_alpha(c) {
+            return false;
+        }
+    }
+    true
+}
+
+fn str_contains_space(s: &str) -> bool {
+    for b in s.as_bytes() {
+        if *b == b' ' {
+            return true;
+        }
+    }
+    false
+}
+
+fn vec_contains_str(list: &Vec<String>, target: &str) -> bool {
+    for i in 0..list.len() {
+        if list[i].as_str() == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn vec_hyps_contains(list: &Vec<(String, f32)>, target: &str) -> bool {
+    for i in 0..list.len() {
+        if list[i].0.as_str() == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn last_n_chars_slice(s: &str, n: usize, alloc: Alloc) -> String {
+    let mut chars: Vec<char> = Vec::with_capacity(s.len(), alloc);
+    for c in s.chars() {
+        chars.push(c);
+    }
+    let start = if chars.len() > n { chars.len() - n } else { 0 };
+    let mut out = String::with_capacity(n * 2, alloc);
+    for i in start..chars.len() {
+        out.push(chars[i]);
+    }
+    out
+}
+
+impl CrispEngine {
+    pub fn new(alloc: Alloc) -> CrispEngine {
+        let mut eng = CrispEngine {
+            alloc,
+            layout: KeyboardLayout::new(alloc),
+            lexicon: Lexicon::new(alloc),
+            personal_lm: PersonalLM::new(alloc),
+            calibrator: ThumbCalibrator::new(),
+            shift: ShiftState::Lower,
+            autocorrect_enabled: true,
+            swipe_enabled: true,
+            dynamic_targets_enabled: true,
+            retroactive_beam_enabled: true,
+            active_raw: String::with_capacity(32, alloc),
+            active_taps: Vec::with_capacity(32, alloc),
+            active_initial_shift: false,
+            active_all_caps: false,
+            candidates: Vec::with_capacity(4, alloc),
+            showing_next_word_preds: false,
+            prev2_word_lower: None,
+            prev_word_lower: None,
+            context_tail: String::with_capacity(160, alloc),
+            last_autocorrect_undo: None,
+            last_committed_word: None,
+            prev_beam: None,
+            just_swiped: None,
+            last_space_ms: 0,
+            last_shift_ms: 0,
+            trackpad_accum: 0.0,
+            last_debug_note: String::with_capacity(48, alloc),
+            last_json_response: String::with_capacity(640, alloc),
+        };
+        eng.populate_next_word_candidates();
+        eng
+    }
+
+    fn empty_action(&self) -> ActionResult {
+        ActionResult {
+            delete_back: 0,
+            insert: String::new(self.alloc),
+            cursor_delta: 0,
+            trigger_globe: false,
+            layout_changed: false,
+        }
+    }
+
+    pub fn word_count(&self) -> usize {
+        self.lexicon.words.len()
+    }
+
+    pub fn set_autocorrect(&mut self, enabled: bool) {
+        self.autocorrect_enabled = enabled;
+    }
+
+    pub fn set_swipe_enabled(&mut self, enabled: bool) {
+        self.swipe_enabled = enabled;
+    }
+
+    pub fn set_research_flags(&mut self, elliptical: bool, dynamic_targets: bool, retroactive_beam: bool) {
+        self.calibrator.elliptical_enabled = elliptical;
+        self.dynamic_targets_enabled = dynamic_targets;
+        self.retroactive_beam_enabled = retroactive_beam;
+    }
+
+    pub fn learn_word(&mut self, word: &str) {
+        let trimmed = word.trim();
+        if !trimmed.is_empty() {
+            self.lexicon.insert_word(trimmed, trimmed, 1.5, true);
+            self.recompute_candidates();
+        }
+    }
+
+    pub fn remove_word(&mut self, word: &str) {
+        let trimmed = word.trim();
+        if !trimmed.is_empty() {
+            self.lexicon.remove_word(trimmed);
+            self.recompute_candidates();
+        }
+    }
+
+    pub fn export_personal_lm(&mut self) -> &str {
+        self.last_json_response = self.personal_lm.export_tsv(self.alloc);
+        self.last_json_response.as_str()
+    }
+
+    pub fn import_personal_lm(&mut self, tsv: &str) {
+        self.personal_lm.import_tsv(tsv);
+        if self.active_raw.is_empty() && self.just_swiped.is_none() {
+            self.populate_next_word_candidates();
+        }
+    }
+
+    pub fn export_calibration_tsv(&mut self) -> &str {
+        self.last_json_response = self.calibrator.export_tsv(self.alloc);
+        self.last_json_response.as_str()
+    }
+
+    pub fn import_calibration_tsv(&mut self, tsv: &str) {
+        self.calibrator.import_tsv(tsv);
+    }
+
+    pub fn reset_calibration(&mut self) {
+        self.calibrator.reset();
+    }
+
+    /// Syncs cursor context from iOS `UITextDocumentProxy.documentContextBeforeInput`.
+    pub fn sync_context(&mut self, before_cursor: &str) {
+        self.active_raw.clear();
+        self.active_taps.clear();
+        self.candidates.clear();
+        self.last_autocorrect_undo = None;
+        self.prev_beam = None;
+        self.just_swiped = None;
+
+        // Preserve `last_committed_word` if the text before cursor still ends with our current
+        // cycled word + delimiter, so `textDidChange` echoes never break repeated `↻` taps!
+        let mut keep_last = false;
+        if let Some(last) = &self.last_committed_word {
+            let mut expected = String::with_capacity(32, self.alloc);
+            expected.push_str(last.alternatives[last.current_idx].as_str());
+            expected.push_str(last.delim.as_str());
+            if before_cursor.ends_with(expected.as_str()) {
+                keep_last = true;
+            }
+        }
+        if !keep_last {
+            self.last_committed_word = None;
+        }
+
+        self.context_tail = last_n_chars_slice(before_cursor, 120, self.alloc);
+        self.prev2_word_lower = None;
+
+        let ends_alpha = match str_last_char(self.context_tail.as_str()) {
+            Some(c) => is_ascii_alpha(c),
+            None => false,
+        };
+        if ends_alpha {
+            self.reattach_trailing_word_from_tail();
+        } else {
+            self.prev_word_lower = extract_last_completed_word(self.context_tail.as_str(), self.alloc);
+            self.update_auto_shift_from_tail();
+            self.populate_next_word_candidates();
+        }
+    }
+
+    /// UTF-8 safe trailing-word reattachment so backspacing or moving the cursor into a word
+    /// seamlessly resumes autocorrect & suggestions (even after multi-byte emojis like `🦀`).
+    fn reattach_trailing_word_from_tail(&mut self) {
+        let tail_copy = self.context_tail.clone();
+        let tail = tail_copy.as_str();
+        let bytes = tail.as_bytes();
+
+        // Walk backward byte-by-byte while ASCII alpha or apostrophe.
+        // Because ASCII bytes are `< 0x80` and never appear inside multi-byte UTF-8 sequences,
+        // the boundary `start` is guaranteed to be a valid UTF-8 char boundary!
+        let mut start = bytes.len();
+        while start > 0 {
+            let b = bytes[start - 1];
+            let is_word_byte = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'\'';
+            if is_word_byte {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let reattached = &tail[start..];
+        if !reattached.is_empty() && reattached.len() <= 28 && str_has_alpha(reattached) {
+            self.active_raw.clear();
+            self.active_taps.clear();
+            self.active_raw.push_str(reattached);
+
+            let mut first_upper = false;
+            let mut all_upper = true;
+            let mut count: usize = 0;
+            for ch in reattached.chars() {
+                if count == 0 {
+                    first_upper = is_ascii_upper(ch);
+                }
+                if !is_ascii_upper(ch) {
+                    all_upper = false;
+                }
+                count += 1;
+                let lo = to_ascii_lower(ch);
+                let pt = match self.layout.key_center_for_char(lo) {
+                    Some(xy) => xy,
+                    None => (0.5, 0.5),
+                };
+                self.active_taps.push(pt);
+            }
+            self.active_initial_shift = first_upper;
+            self.active_all_caps = count > 1 && all_upper;
+            self.prev_word_lower = extract_last_completed_word(&tail[..start], self.alloc);
+            self.recompute_candidates();
+        } else {
+            self.prev_word_lower = extract_last_completed_word(tail, self.alloc);
+        }
+    }
+
+    pub fn on_swipe(&mut self, points: &[(f32, f32)], _timestamp_ms: u64) -> &str {
+        let mut res = self.empty_action();
+        if !self.swipe_enabled || points.len() < 3 || self.layout.symbols_mode {
+            return self.write_action_json(res);
+        }
+        for i in 0..points.len() {
+            if !f32_is_finite(points[i].0) || !f32_is_finite(points[i].1) {
+                return self.write_action_json(res);
+            }
+        }
+
+        if !self.active_raw.is_empty() {
+            self.commit_active_with_delimiter(' ', true, &mut res);
+        }
+
+        let tail_last = str_last_char(self.context_tail.as_str());
+        let needs_leading_space = self.just_swiped.is_some()
+            || match tail_last {
+                None => false,
+                Some(c) => {
+                    !(is_ws(c)
+                        || c == '('
+                        || c == '['
+                        || c == '"'
+                        || c == '\''
+                        || c == '@'
+                        || c == '#'
+                        || c == '/')
+                }
+            };
+
+        let init_shift = self.shift != ShiftState::Lower;
+        let all_caps = self.shift == ShiftState::CapsLock;
+
+        let prev_ref: Option<&str> = match &self.prev_word_lower {
+            Some(s) => Some(s.as_str()),
+            None => None,
+        };
+        let swipe_cands = decode_swipe(
+            &self.layout,
+            &self.lexicon,
+            points,
+            init_shift,
+            all_caps,
+            prev_ref,
+            self.alloc,
+        );
+
+        if swipe_cands.is_empty() {
+            return self.write_action_json(res);
+        }
+
+        let best_text = swipe_cands[0].text.clone();
+        if needs_leading_space {
+            res.insert.push(' ');
+            self.context_tail.push(' ');
+        }
+        let word_chars = str_char_count(best_text.as_str());
+        res.insert.push_str(best_text.as_str());
+        self.context_tail.push_str(best_text.as_str());
+
+        if self.shift == ShiftState::ShiftOnce {
+            self.shift = ShiftState::Lower;
+            res.layout_changed = true;
+        }
+
+        let last_alpha = alpha_lower_only(best_text.as_str(), self.alloc);
+        if !last_alpha.is_empty() {
+            let p_ref: Option<&str> = match &self.prev_word_lower {
+                Some(s) => Some(s.as_str()),
+                None => None,
+            };
+            self.personal_lm.record_transition(p_ref, best_text.as_str());
+            self.prev2_word_lower = self.prev_word_lower.take();
+            self.prev_word_lower = Some(last_alpha);
+        }
+
+        let extra: usize = if needs_leading_space { 1 } else { 0 };
+        self.just_swiped = Some(JustSwipedState {
+            inserted_total_chars: word_chars + extra,
+            word_chars,
+            had_leading_space: needs_leading_space,
+        });
+        self.last_autocorrect_undo = None;
+        self.showing_next_word_preds = false;
+        self.candidates = swipe_cands;
+
+        self.write_action_json(res)
+    }
+
+    pub fn on_tap(
+        &mut self,
+        x_down: f32,
+        y_down: f32,
+        drift_norm: f32,
+        timestamp_ms: u64,
+        is_long_press: bool,
+    ) -> &str {
+        if !f32_is_finite(x_down)
+            || !f32_is_finite(y_down)
+            || !f32_is_finite(drift_norm)
+            || (drift_norm > 0.38 && !is_long_press)
+        {
+            let empty = self.empty_action();
+            return self.write_action_json(empty);
+        }
+
+        let x = f32_clamp(x_down, 0.0, 1.0);
+        let y = f32_clamp(y_down, 0.0, 1.0);
+        self.last_debug_note.clear();
+        self.calibrator.observe_tap_timing(x, timestamp_ms);
+
+        // Anchored Dynamic Invisible Key-Target Resizing (ACM IUI 2010):
+        // Center taps inside the anchor core are untouched; edge/gap taps expand smoothly
+        // toward probable next letters in the active trie prefix.
+        let use_dynamic = self.dynamic_targets_enabled
+            && !self.layout.symbols_mode
+            && !is_long_press
+            && (self.active_raw.is_empty()
+                || (str_all_alpha(self.active_raw.as_str())
+                    && classify_context(self.context_tail.as_str(), self.active_raw.as_str())
+                        == TypingContextMode::NormalProse));
+
+        let geom_key = self.layout.nearest_key(x, y);
+        let key: KeyCap = if use_dynamic {
+            let pref_low = self.active_raw.as_str().to_ascii_lowercase(self.alloc);
+            let cal_opt: Option<&ThumbCalibrator> = if self.calibrator.enabled {
+                Some(&self.calibrator)
+            } else {
+                None
+            };
+            let prev_tap: Option<(f32, f32)> = if self.active_taps.is_empty() {
+                None
+            } else {
+                Some(self.active_taps[self.active_taps.len() - 1])
+            };
+            let resolved = self.layout.resolve_anchored_dynamic_key(
+                x,
+                y,
+                pref_low.as_str(),
+                &self.lexicon,
+                cal_opt,
+                prev_tap,
+            );
+            if resolved.label_lower != geom_key.label_lower {
+                self.last_debug_note = format!(self.alloc, "DYN:{}→{}", geom_key.label_lower, resolved.label_lower);
+            }
+            resolved
+        } else {
+            geom_key
+        };
+
+        let mut res = self.empty_action();
+
+        if is_long_press {
+            if let Some(sec) = key.secondary {
+                self.last_autocorrect_undo = None;
+                self.handle_character_input(sec, x, y, true, &mut res);
+                return self.write_action_json(res);
+            }
+        }
+
+        match key.kind {
+            KeyKind::Char(base_ch) => {
+                self.last_autocorrect_undo = None;
+                self.handle_character_input(base_ch, x, y, false, &mut res);
+            }
+            KeyKind::Space => {
+                if self.just_swiped.take().is_some() {
+                    res.insert.push(' ');
+                    self.context_tail.push(' ');
+                    self.last_space_ms = timestamp_ms;
+                    self.update_auto_shift_from_tail();
+                    self.populate_next_word_candidates();
+                    return self.write_action_json(res);
+                }
+
+                // Double-space shortcut: `word ` + Space (<420ms) => `word. `
+                let dt_space = if timestamp_ms >= self.last_space_ms {
+                    timestamp_ms - self.last_space_ms
+                } else {
+                    9999
+                };
+                if self.active_raw.is_empty()
+                    && self.last_space_ms > 0
+                    && dt_space <= 420
+                    && self.context_tail.as_str().ends_with(" ")
+                    && self.context_tail.len() >= 2
+                {
+                    let prefix_str = &self.context_tail.as_str()[..self.context_tail.len() - 1];
+                    let before_space = str_last_char(prefix_str).unwrap_or(' ');
+                    if is_ascii_alnum(before_space) {
+                        str_pop_char(&mut self.context_tail);
+                        self.context_tail.push_str(". ");
+                        res.delete_back = 1;
+                        res.insert.push_str(". ");
+                        self.last_space_ms = 0;
+                        self.last_autocorrect_undo = None;
+                        self.populate_next_word_candidates();
+                        return self.write_action_json(res);
+                    }
+                }
+
+                self.commit_active_with_delimiter(' ', true, &mut res);
+                self.last_space_ms = timestamp_ms;
+
+                if self.layout.symbols_mode {
+                    self.layout.symbols_mode = false;
+                    self.layout.rebuild();
+                    res.layout_changed = true;
+                }
+                self.update_auto_shift_from_tail();
+                self.populate_next_word_candidates();
+            }
+            KeyKind::Return => {
+                self.just_swiped = None;
+                self.commit_active_with_delimiter('\n', true, &mut res);
+                self.populate_next_word_candidates();
+            }
+            KeyKind::Backspace => {
+                // 1. 1-tap Whole-Word Delete right after a Swipe
+                if let Some(sw) = self.just_swiped.take() {
+                    str_pop_chars(&mut self.context_tail, sw.inserted_total_chars);
+                    res.delete_back = sw.inserted_total_chars;
+                    self.candidates.clear();
+                    self.prev_word_lower = extract_last_completed_word(self.context_tail.as_str(), self.alloc);
+                    self.update_auto_shift_from_tail();
+                    res.layout_changed = true;
+                    return self.write_action_json(res);
+                }
+
+                // 2. 1-tap Undo right after an Autocorrect on Space/punctuation
+                if let Some(undo) = self.last_autocorrect_undo.take() {
+                    let orig_raw = undo.0;
+                    let committed_with_delim = undo.1;
+                    let del_chars = str_char_count(committed_with_delim.as_str());
+                    str_pop_chars(&mut self.context_tail, del_chars);
+                    let delim = str_last_char(committed_with_delim.as_str()).unwrap_or(' ');
+                    res.delete_back = del_chars;
+                    res.insert.push_str(orig_raw.as_str());
+                    res.insert.push(delim);
+                    self.context_tail.push_str(res.insert.as_str());
+                    // Critical Build 36 fix: clear prev_beam on undo so retroactive beam never re-corrupts!
+                    self.prev_beam = None;
+                    self.prev_word_lower = Some(orig_raw.as_str().to_ascii_lowercase(self.alloc));
+                    return self.write_action_json(res);
+                }
+
+                // Critical Build 36 fix: any backspace invalidates stale prev_beam!
+                self.prev_beam = None;
+
+                if !self.active_raw.is_empty() {
+                    str_pop_char(&mut self.active_raw);
+                    let _ = self.active_taps.pop();
+                    str_pop_char(&mut self.context_tail);
+                    res.delete_back = 1;
+                    self.recompute_candidates();
+                } else if !self.context_tail.is_empty() {
+                    str_pop_char(&mut self.context_tail);
+                    res.delete_back = 1;
+                    let tail_c = str_last_char(self.context_tail.as_str());
+                    let lands_in_word = match tail_c {
+                        Some(c) => is_ascii_alpha(c) || c == '\'',
+                        None => false,
+                    };
+                    if lands_in_word {
+                        self.reattach_trailing_word_from_tail();
+                    } else {
+                        self.prev_word_lower = extract_last_completed_word(self.context_tail.as_str(), self.alloc);
+                    }
+                } else {
+                    res.delete_back = 1;
+                }
+                self.update_auto_shift_from_tail();
+                res.layout_changed = true;
+            }
+            KeyKind::Shift => {
+                // In-place case cycling (`lower` -> `Title` -> `UPPER`) on active word
+                if !self.active_raw.is_empty() && str_has_alpha(self.active_raw.as_str()) {
+                    let old_chars = str_char_count(self.active_raw.as_str());
+                    let cycled_pair = cycle_word_case(self.active_raw.as_str(), self.alloc);
+                    let cycled = cycled_pair.0;
+                    let next_shift = cycled_pair.1;
+                    str_pop_chars(&mut self.context_tail, old_chars);
+                    self.context_tail.push_str(cycled.as_str());
+                    self.active_raw = cycled.clone();
+                    self.active_initial_shift = next_shift != ShiftState::Lower;
+                    self.active_all_caps = next_shift == ShiftState::CapsLock;
+                    self.shift = ShiftState::Lower;
+                    res.delete_back = old_chars;
+                    res.insert = cycled;
+                    res.layout_changed = true;
+                    self.recompute_candidates();
+                    return self.write_action_json(res);
+                }
+
+                // In-place case cycling on just-swiped word
+                if let Some(sw) = &mut self.just_swiped {
+                    let total_tail_chars = str_char_count(self.context_tail.as_str());
+                    if total_tail_chars >= sw.word_chars {
+                        let cur_word = last_n_chars_slice(self.context_tail.as_str(), sw.word_chars, self.alloc);
+                        let cycled_pair = cycle_word_case(cur_word.as_str(), self.alloc);
+                        let cycled = cycled_pair.0;
+                        let next_shift = cycled_pair.1;
+                        str_pop_chars(&mut self.context_tail, sw.word_chars);
+                        self.context_tail.push_str(cycled.as_str());
+                        let new_len = str_char_count(cycled.as_str());
+                        let extra: usize = if sw.had_leading_space { 1 } else { 0 };
+                        sw.inserted_total_chars = new_len + extra;
+                        sw.word_chars = new_len;
+                        res.delete_back = str_char_count(cur_word.as_str());
+                        res.insert = cycled;
+                        res.layout_changed = true;
+                        for ci in 0..self.candidates.len() {
+                            let old_t = self.candidates[ci].text.clone();
+                            let new_t = match next_shift {
+                                ShiftState::Lower => old_t.as_str().to_ascii_lowercase(self.alloc),
+                                ShiftState::CapsLock => old_t.as_str().to_ascii_uppercase(self.alloc),
+                                ShiftState::ShiftOnce => {
+                                    let mut s = String::with_capacity(old_t.len(), self.alloc);
+                                    let mut first = true;
+                                    for c in old_t.chars() {
+                                        if first {
+                                            s.push(to_ascii_upper(c));
+                                            first = false;
+                                        } else {
+                                            s.push(to_ascii_lower(c));
+                                        }
+                                    }
+                                    s
+                                }
+                            };
+                            self.candidates[ci].text = new_t;
+                        }
+                        self.last_shift_ms = timestamp_ms;
+                        return self.write_action_json(res);
+                    }
+                }
+
+                let dt_shift = if timestamp_ms >= self.last_shift_ms {
+                    timestamp_ms - self.last_shift_ms
+                } else {
+                    9999
+                };
+                let is_double = self.last_shift_ms > 0 && dt_shift <= 350;
+                self.shift = match self.shift {
+                    ShiftState::Lower => ShiftState::ShiftOnce,
+                    ShiftState::ShiftOnce => {
+                        if is_double { ShiftState::CapsLock } else { ShiftState::Lower }
+                    }
+                    ShiftState::CapsLock => ShiftState::Lower,
+                };
+                self.last_shift_ms = timestamp_ms;
+                res.layout_changed = true;
+            }
+            KeyKind::SymbolsToggle => {
+                self.layout.symbols_mode = !self.layout.symbols_mode;
+                self.layout.rebuild();
+                res.layout_changed = true;
+            }
+        }
+
+        self.write_action_json(res)
+    }
+
+    fn handle_character_input(
+        &mut self,
+        base_ch: char,
+        x: f32,
+        y: f32,
+        from_secondary: bool,
+        res: &mut ActionResult,
+    ) {
+        // Slack-style `::query` & `:shortcode:` Emoji Search handling on `:`
+        if base_ch == ':' {
+            if self.active_raw.as_str() == ":" {
+                self.push_literal_char(':', x, y, res);
+                return;
+            }
+            let raw_copy = self.active_raw.clone();
+            if let Some(slack_inner) = raw_copy.as_str().strip_prefix("::") {
+                if !slack_inner.is_empty() {
+                    if let Some(emoji) = self.lexicon.lookup_emoji_shortcode(slack_inner) {
+                        let old_chars = str_char_count(raw_copy.as_str());
+                        str_pop_chars(&mut self.context_tail, old_chars);
+                        res.delete_back = old_chars;
+                        res.insert.push_str(emoji);
+                        self.context_tail.push_str(emoji);
+                        self.active_raw.clear();
+                        self.active_taps.clear();
+                        self.candidates.clear();
+                        self.just_swiped = None;
+                        return;
+                    }
+                }
+            }
+            if let Some(short_inner) = raw_copy.as_str().strip_prefix(":") {
+                if !short_inner.is_empty() && !short_inner.starts_with(":") {
+                    if let Some(emoji) = self.lexicon.lookup_emoji_shortcode(short_inner) {
+                        let old_chars = str_char_count(raw_copy.as_str());
+                        str_pop_chars(&mut self.context_tail, old_chars);
+                        res.delete_back = old_chars;
+                        res.insert.push_str(emoji);
+                        self.context_tail.push_str(emoji);
+                        self.active_raw.clear();
+                        self.active_taps.clear();
+                        self.candidates.clear();
+                        self.just_swiped = None;
+                        return;
+                    }
+                }
+            }
+            if self.active_raw.is_empty() {
+                self.just_swiped = None;
+                if self.context_tail.as_str().ends_with(":") {
+                    self.active_raw.push_str("::");
+                    self.active_taps.push((x, y));
+                    self.active_taps.push((x, y));
+                    self.context_tail.push(':');
+                    res.insert.push(':');
+                    self.recompute_candidates();
+                    return;
+                }
+                let at_ws = match str_last_char(self.context_tail.as_str()) {
+                    None => true,
+                    Some(c) => is_ws(c),
+                };
+                if at_ws {
+                    self.push_literal_char(':', x, y, res);
+                    return;
+                }
+            }
+        }
+
+        // Inside `::query` live emoji search mode
+        if self.active_raw.as_str().starts_with("::")
+            && (is_ascii_alnum(base_ch) || base_ch == '_' || base_ch == '+' || base_ch == '-')
+        {
+            let ch = to_ascii_lower(base_ch);
+            if self.shift == ShiftState::ShiftOnce {
+                self.shift = ShiftState::Lower;
+                res.layout_changed = true;
+            }
+            self.push_literal_char(ch, x, y, res);
+            return;
+        }
+
+        if is_ascii_alpha(base_ch) && !from_secondary {
+            if self.just_swiped.take().is_some() {
+                res.insert.push(' ');
+                self.context_tail.push(' ');
+                self.update_auto_shift_from_tail();
+            }
+
+            let out_ch = match self.shift {
+                ShiftState::Lower => to_ascii_lower(base_ch),
+                ShiftState::ShiftOnce | ShiftState::CapsLock => to_ascii_upper(base_ch),
+            };
+            if self.active_raw.is_empty() {
+                self.active_initial_shift = self.shift != ShiftState::Lower;
+                self.active_all_caps = self.shift == ShiftState::CapsLock;
+            } else if self.shift != ShiftState::CapsLock {
+                self.active_all_caps = false;
+            }
+
+            self.active_raw.push(out_ch);
+            self.active_taps.push((x, y));
+            self.context_tail.push(out_ch);
+            res.insert.push(out_ch);
+
+            if self.shift == ShiftState::ShiftOnce {
+                self.shift = ShiftState::Lower;
+                res.layout_changed = true;
+            }
+            self.recompute_candidates();
+        } else if is_ascii_alnum(base_ch) || base_ch == '\'' || base_ch == '_' {
+            if self.just_swiped.take().is_some() && base_ch != '\'' {
+                res.insert.push(' ');
+                self.context_tail.push(' ');
+            }
+            self.push_literal_char(base_ch, x, y, res);
+        } else {
+            // Punctuation / delimiter
+            if self.just_swiped.take().is_some() {
+                res.insert.push(base_ch);
+                self.context_tail.push(base_ch);
+                self.candidates.clear();
+                return;
+            }
+
+            // Smart punctuation attachment: `"hello "` + `.` -> `"hello."`
+            let is_attaching_punct =
+                base_ch == '.' || base_ch == ',' || base_ch == '?' || base_ch == '!' || base_ch == ';';
+            if self.active_raw.is_empty()
+                && is_attaching_punct
+                && self.context_tail.as_str().ends_with(" ")
+                && self.context_tail.len() >= 2
+            {
+                let prefix_str = &self.context_tail.as_str()[..self.context_tail.len() - 1];
+                let before_sp = str_last_char(prefix_str).unwrap_or(' ');
+                if is_ascii_alnum(before_sp)
+                    || before_sp == '"'
+                    || before_sp == '\''
+                    || before_sp == ')'
+                    || before_sp == ']'
+                {
+                    str_pop_char(&mut self.context_tail);
+                    self.context_tail.push(base_ch);
+                    res.delete_back = 1;
+                    res.insert.push(base_ch);
+                    self.last_autocorrect_undo = None;
+                    self.last_committed_word = None;
+                    self.populate_next_word_candidates();
+                    return;
+                }
+            }
+
+            let ctx_mode = classify_context(self.context_tail.as_str(), self.active_raw.as_str());
+            let allow_auto = ctx_mode == TypingContextMode::NormalProse
+                && !from_secondary
+                && (is_attaching_punct || base_ch == ':');
+            self.commit_active_with_delimiter(base_ch, allow_auto, res);
+        }
+    }
+
+    pub fn accept_candidate(&mut self, slot_index: usize) -> &str {
+        let mut res = self.empty_action();
+        if slot_index >= self.candidates.len() {
+            return self.write_action_json(res);
+        }
+        let chosen_text = self.candidates[slot_index].text.clone();
+
+        // Case A: Replace just-swiped word in-place
+        if let Some(sw) = self.just_swiped.take() {
+            str_pop_chars(&mut self.context_tail, sw.word_chars);
+            res.delete_back = sw.word_chars;
+            res.insert.push_str(chosen_text.as_str());
+            res.insert.push(' ');
+            self.context_tail.push_str(res.insert.as_str());
+            let tok = last_ws_token(chosen_text.as_str());
+            let nl = alpha_lower_only(tok, self.alloc);
+            self.prev_word_lower = if nl.is_empty() { None } else { Some(nl) };
+            self.update_auto_shift_from_tail();
+            self.populate_next_word_candidates();
+            return self.write_action_json(res);
+        }
+
+        // Case B: Next-word prediction chip tapped
+        if self.active_raw.is_empty() && self.showing_next_word_preds {
+            let need_sp = match str_last_char(self.context_tail.as_str()) {
+                None => false,
+                Some(c) => !is_ws(c),
+            };
+            if need_sp {
+                res.insert.push(' ');
+            }
+            res.insert.push_str(chosen_text.as_str());
+            res.insert.push(' ');
+            self.context_tail.push_str(res.insert.as_str());
+            let p_ref: Option<&str> = match &self.prev_word_lower {
+                Some(s) => Some(s.as_str()),
+                None => None,
+            };
+            self.personal_lm.record_transition(p_ref, chosen_text.as_str());
+            let next_low = alpha_lower_only(chosen_text.as_str(), self.alloc);
+            if !next_low.is_empty() {
+                self.prev2_word_lower = self.prev_word_lower.take();
+                self.prev_word_lower = Some(next_low);
+            }
+            self.update_auto_shift_from_tail();
+            self.populate_next_word_candidates();
+            return self.write_action_json(res);
+        }
+
+        // Case C: Suggestion chip tapped while composing an active word
+        let old_len = str_char_count(self.active_raw.as_str());
+        str_pop_chars(&mut self.context_tail, old_len);
+        res.delete_back = old_len;
+        res.insert.push_str(chosen_text.as_str());
+        res.insert.push(' ');
+        self.context_tail.push_str(res.insert.as_str());
+
+        // Never auto-learn unknown words on tap; users explicitly add words via long-press confirmation.
+        let p_ref: Option<&str> = match &self.prev_word_lower {
+            Some(s) => Some(s.as_str()),
+            None => None,
+        };
+        self.personal_lm.record_transition(p_ref, chosen_text.as_str());
+
+        let tok = last_ws_token(chosen_text.as_str());
+        let next_low = alpha_lower_only(tok, self.alloc);
+        if !next_low.is_empty() {
+            self.prev2_word_lower = self.prev_word_lower.take();
+            self.prev_word_lower = Some(next_low);
+        }
+
+        // Save alternatives so tapping `↻` keeps cycling
+        let mut cycle_alts: Vec<String> = Vec::with_capacity(self.candidates.len() + 2, self.alloc);
+        cycle_alts.push(chosen_text);
+        for ci in 0..self.candidates.len() {
+            let ct = self.candidates[ci].text.as_str();
+            if !vec_contains_str(&cycle_alts, ct) {
+                cycle_alts.push(String::from(ct, self.alloc));
+            }
+        }
+        if !self.active_raw.is_empty() && !vec_contains_str(&cycle_alts, self.active_raw.as_str()) {
+            cycle_alts.push(self.active_raw.clone());
+        }
+        if cycle_alts.len() > 1 {
+            self.last_committed_word = Some(LastCommittedWord {
+                alternatives: cycle_alts,
+                current_idx: 0,
+                delim: String::from(" ", self.alloc),
+            });
+        } else {
+            self.last_committed_word = None;
+        }
+
+        self.active_raw.clear();
+        self.active_taps.clear();
+        self.last_autocorrect_undo = None;
+        self.update_auto_shift_from_tail();
+        self.populate_next_word_candidates();
+        self.write_action_json(res)
+    }
+
+    pub fn on_backspace_scrub(&mut self, delta_x_norm: f32) -> &str {
+        let mut res = self.empty_action();
+        if !f32_is_finite(delta_x_norm) || delta_x_norm >= -0.06 {
+            return self.write_action_json(res);
+        }
+        self.just_swiped = None;
+        self.prev_beam = None;
+
+        let mut words_f = ((-delta_x_norm) / 0.11).floor();
+        if words_f < 1.0 {
+            words_f = 1.0;
+        }
+        let mut words_to_delete = words_f as usize;
+        if words_to_delete > 32 {
+            words_to_delete = 32;
+        }
+        let mut deleted_chars: usize = 0;
+
+        if !self.active_raw.is_empty() {
+            let n = str_char_count(self.active_raw.as_str());
+            deleted_chars += n;
+            str_pop_chars(&mut self.context_tail, n);
+            self.active_raw.clear();
+            self.active_taps.clear();
+            self.candidates.clear();
+        }
+
+        let remaining_words = if deleted_chars > 0 {
+            if words_to_delete > 0 { words_to_delete - 1 } else { 0 }
+        } else {
+            words_to_delete
+        };
+
+        let mut w_idx: usize = 0;
+        while w_idx < remaining_words {
+            while match str_last_char(self.context_tail.as_str()) {
+                Some(c) => is_ws(c),
+                None => false,
+            } {
+                str_pop_char(&mut self.context_tail);
+                deleted_chars += 1;
+            }
+            while match str_last_char(self.context_tail.as_str()) {
+                Some(c) => !is_ws(c),
+                None => false,
+            } {
+                str_pop_char(&mut self.context_tail);
+                deleted_chars += 1;
+            }
+            w_idx += 1;
+        }
+
+        res.delete_back = if deleted_chars > 0 { deleted_chars } else { 1 };
+        self.last_autocorrect_undo = None;
+        self.prev_word_lower = extract_last_completed_word(self.context_tail.as_str(), self.alloc);
+        self.update_auto_shift_from_tail();
+        self.write_action_json(res)
+    }
+
+    pub fn on_spacebar_trackpad(&mut self, delta_x_norm: f32) -> i32 {
+        if !f32_is_finite(delta_x_norm) {
+            return 0;
+        }
+        self.trackpad_accum += f32_clamp(delta_x_norm, -1.0, 1.0);
+        let step_unit: f32 = 0.024;
+        let steps = (self.trackpad_accum / step_unit).trunc() as i32;
+        if steps != 0 {
+            self.trackpad_accum -= (steps as f32) * step_unit;
+            self.active_raw.clear();
+            self.active_taps.clear();
+            self.candidates.clear();
+            self.last_autocorrect_undo = None;
+            self.just_swiped = None;
+            self.prev_beam = None;
+        }
+        steps
+    }
+
+    pub fn export_layout_json(&mut self) -> &str {
+        let mut s = String::with_capacity(4096, self.alloc);
+        s.push_str("{\"symbols_mode\":");
+        s.push_str(if self.layout.symbols_mode { "true" } else { "false" });
+        s.push_str(",\"word_count\":");
+        push_usize_dec(&mut s, self.lexicon.words.len(), self.alloc);
+        s.push_str(",\"shift\":\"");
+        s.push_str(self.shift_name());
+        s.push_str("\",\"keys\":[");
+
+        for i in 0..self.layout.keys.len() {
+            if i > 0 {
+                s.push(',');
+            }
+            let k = self.layout.keys[i];
+            let kind_str = match k.kind {
+                KeyKind::Char(_) => "char",
+                KeyKind::Shift => "shift",
+                KeyKind::Backspace => "backspace",
+                KeyKind::SymbolsToggle => "symbols",
+                KeyKind::Space => "space",
+                KeyKind::Return => "return",
+            };
+            let disp = match self.shift {
+                ShiftState::Lower => k.label_lower,
+                ShiftState::ShiftOnce | ShiftState::CapsLock => k.label_upper,
+            };
+            s.push_str("{\"kind\":\"");
+            s.push_str(kind_str);
+            s.push_str("\",\"label\":\"");
+            push_json_escaped_char(&mut s, disp);
+            s.push_str("\",\"secondary\":");
+            if let Some(sec) = k.secondary {
+                s.push('"');
+                push_json_escaped_char(&mut s, sec);
+                s.push('"');
+            } else {
+                s.push_str("null");
+            }
+            s.push_str(",\"x\":");
+            push_f32_4(&mut s, k.x, self.alloc);
+            s.push_str(",\"y\":");
+            push_f32_4(&mut s, k.y, self.alloc);
+            s.push_str(",\"w\":");
+            push_f32_4(&mut s, k.w, self.alloc);
+            s.push_str(",\"h\":");
+            push_f32_4(&mut s, k.h, self.alloc);
+            s.push('}');
+        }
+        s.push_str("]}");
+        self.last_json_response = s;
+        self.last_json_response.as_str()
+    }
+
+    fn push_literal_char(&mut self, ch: char, x: f32, y: f32, res: &mut ActionResult) {
+        self.active_raw.push(ch);
+        self.active_taps.push((x, y));
+        self.context_tail.push(ch);
+        res.insert.push(ch);
+        self.recompute_candidates();
+    }
+
+    fn observe_committed_word_calibration(&mut self, word_lower: &str) {
+        let bytes = word_lower.as_bytes();
+        if bytes.len() != self.active_taps.len() || bytes.is_empty() {
+            return;
+        }
+        let sx = self.layout.sigma_x;
+        let sy = self.layout.sigma_y;
+        for i in 0..bytes.len() {
+            let b = bytes[i];
+            if b >= b'a' && b <= b'z' {
+                let ch = char::from_u32(b as u32).unwrap_or('a');
+                if let Some(kxy) = self.layout.key_center_for_char(ch) {
+                    let txy = self.active_taps[i];
+                    self.calibrator.observe_key_tap(
+                        (b - b'a') as usize,
+                        txy.0,
+                        txy.1,
+                        kxy.0,
+                        kxy.1,
+                        sx,
+                        sy,
+                    );
+                }
+            }
+        }
+    }
+
+    fn commit_active_with_delimiter(&mut self, delim: char, allow_autocorrect: bool, res: &mut ActionResult) {
+        if self.active_raw.is_empty() {
+            res.insert.push(delim);
+            self.context_tail.push(delim);
+            self.last_autocorrect_undo = None;
+            return;
+        }
+
+        let ctx_mode = classify_context(self.context_tail.as_str(), self.active_raw.as_str());
+        let effective_auto =
+            self.autocorrect_enabled && allow_autocorrect && ctx_mode == TypingContextMode::NormalProse;
+
+        let orig = self.active_raw.clone();
+        let mut final_word = orig.clone();
+        let mut did_autocorrect = false;
+
+        if effective_auto {
+            if !self.candidates.is_empty() {
+                if self.candidates[0].auto_commit_eligible
+                    && self.candidates[0].text.as_str() != orig.as_str()
+                {
+                    final_word = self.candidates[0].text.clone();
+                    did_autocorrect = true;
+                }
+            }
+            if self.retroactive_beam_enabled {
+                let p_ref: Option<&str> = match &self.prev_word_lower {
+                    Some(s) => Some(s.as_str()),
+                    None => None,
+                };
+                if let Some(ctx_fixed) = context_lm::contextual_curr_fix(p_ref, final_word.as_str(), self.alloc) {
+                    if ctx_fixed.as_str() != final_word.as_str() {
+                        self.last_debug_note = format!(self.alloc, "CTX:{}→{}", final_word, ctx_fixed);
+                        final_word = ctx_fixed;
+                        did_autocorrect = true;
+                    }
+                }
+            }
+        }
+
+        // 2-Word Retroactive Contextual Beam Decoding (VelociTap-inspired)
+        let mut retro_prev_replacement: Option<(String, String)> = None;
+        if effective_auto && self.retroactive_beam_enabled && delim == ' ' {
+            if let Some(prev_b) = &self.prev_beam {
+                let mut expected_tail = String::with_capacity(prev_b.committed.len() + orig.len() + 2, self.alloc);
+                expected_tail.push_str(prev_b.committed.as_str());
+                expected_tail.push(prev_b.delim);
+                expected_tail.push_str(orig.as_str());
+
+                let mut tail_matches_on_boundary = false;
+                if prev_b.delim == ' '
+                    && self.context_tail.as_str().ends_with(expected_tail.as_str())
+                    && self.context_tail.len() >= expected_tail.len()
+                {
+                    let prefix_len = self.context_tail.len() - expected_tail.len();
+                    if prefix_len == 0 {
+                        tail_matches_on_boundary = true;
+                    } else {
+                        let pref = &self.context_tail.as_str()[..prefix_len];
+                        if let Some(bc) = str_last_char(pref) {
+                            if is_ws(bc) {
+                                tail_matches_on_boundary = true;
+                            }
+                        }
+                    }
+                }
+
+                if tail_matches_on_boundary {
+                    if let Some(fixed_prev) =
+                        context_lm::retroactive_prev_fix(prev_b.committed.as_str(), final_word.as_str(), self.alloc)
+                    {
+                        if fixed_prev.as_str() != prev_b.committed.as_str() {
+                            retro_prev_replacement = Some((prev_b.committed.clone(), fixed_prev));
+                        }
+                    } else if prev_b.hypotheses.len() >= 2 {
+                        let curr_low = alpha_apos_lower(final_word.as_str(), self.alloc);
+                        let base_prev_low = alpha_apos_lower(prev_b.committed.as_str(), self.alloc);
+                        let base_ctx = self.lexicon.bigram_boost(Some(base_prev_low.as_str()), curr_low.as_str())
+                            + self.personal_lm.personal_boost(Some(base_prev_low.as_str()), curr_low.as_str())
+                            + context_lm::beam_pair_bonus(base_prev_low.as_str(), curr_low.as_str());
+
+                        let mut base_h1_score: f32 = 0.0;
+                        for hi in 0..prev_b.hypotheses.len() {
+                            if prev_b.hypotheses[hi].0.as_str() == prev_b.committed.as_str() {
+                                base_h1_score = prev_b.hypotheses[hi].1;
+                                break;
+                            }
+                        }
+                        let base_joint = base_h1_score + base_ctx;
+
+                        let mut best_alt: Option<(String, f32)> = None;
+                        for hi in 0..prev_b.hypotheses.len() {
+                            let h1 = prev_b.hypotheses[hi].0.as_str();
+                            let h1_sc = prev_b.hypotheses[hi].1;
+                            if h1 == prev_b.committed.as_str() {
+                                continue;
+                            }
+                            let h1_alpha = alpha_lower_only(h1, self.alloc);
+                            if self.lexicon.exact_word_id(h1_alpha.as_str()).is_none() {
+                                continue;
+                            }
+                            let h1_low = alpha_apos_lower(h1, self.alloc);
+                            let alt_ctx = self.lexicon.bigram_boost(Some(h1_low.as_str()), curr_low.as_str())
+                                + self.personal_lm.personal_boost(Some(h1_low.as_str()), curr_low.as_str())
+                                + context_lm::beam_pair_bonus(h1_low.as_str(), curr_low.as_str());
+                            if alt_ctx < base_ctx + 1.5 {
+                                continue;
+                            }
+                            let joint = h1_sc + alt_ctx;
+                            if joint >= base_joint + 1.5 {
+                                let better = match &best_alt {
+                                    None => true,
+                                    Some(ba) => joint > ba.1,
+                                };
+                                if better {
+                                    best_alt = Some((String::from(h1, self.alloc), joint));
+                                }
+                            }
+                        }
+                        if let Some(ba) = best_alt {
+                            retro_prev_replacement = Some((prev_b.committed.clone(), ba.0));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(rr) = retro_prev_replacement {
+            let old_prev = rr.0;
+            let new_prev = rr.1;
+            let del_total = str_char_count(old_prev.as_str()) + 1 + str_char_count(orig.as_str());
+            str_pop_chars(&mut self.context_tail, del_total);
+            let old_pair = format!(self.alloc, "{} {}", old_prev, orig);
+            let committed_pair = format!(self.alloc, "{} {}{}", new_prev, final_word, delim);
+            res.delete_back = del_total;
+            res.insert = committed_pair.clone();
+            self.context_tail.push_str(committed_pair.as_str());
+            self.last_autocorrect_undo = Some((old_pair, committed_pair, false));
+            self.last_debug_note = format!(self.alloc, "RETRO:{}→{}", old_prev, new_prev);
+        } else if did_autocorrect {
+            let orig_chars = str_char_count(orig.as_str());
+            str_pop_chars(&mut self.context_tail, orig_chars);
+            res.delete_back = orig_chars;
+            let committed = format!(self.alloc, "{}{}", final_word, delim);
+            res.insert = committed.clone();
+            self.context_tail.push_str(committed.as_str());
+            let auto_shifted = self.active_initial_shift && !self.active_all_caps;
+            self.last_autocorrect_undo = Some((orig.clone(), committed, auto_shifted));
+            if self.last_debug_note.is_empty() {
+                self.last_debug_note = format!(self.alloc, "AUTO:{}→{}", orig, final_word);
+            }
+        } else {
+            res.insert.push(delim);
+            self.context_tail.push(delim);
+            self.last_autocorrect_undo = None;
+        }
+
+        // Save only dictionary-backed hypotheses into `prev_beam`
+        let mut beam_hyps: Vec<(String, f32)> = Vec::with_capacity(4, self.alloc);
+        let mut final_score: f32 = 0.0;
+        for ci in 0..self.candidates.len() {
+            if self.candidates[ci].text.as_str() == final_word.as_str() {
+                final_score = self.candidates[ci].score;
+                break;
+            }
+        }
+        beam_hyps.push((final_word.clone(), final_score));
+        for ci in 0..self.candidates.len() {
+            if beam_hyps.len() >= 3 {
+                break;
+            }
+            if !self.candidates[ci].is_literal
+                && !vec_hyps_contains(&beam_hyps, self.candidates[ci].text.as_str())
+            {
+                beam_hyps.push((self.candidates[ci].text.clone(), self.candidates[ci].score));
+            }
+        }
+        if delim == ' ' && !str_contains_space(final_word.as_str()) {
+            self.prev_beam = Some(PrevWordBeam {
+                committed: final_word.clone(),
+                delim,
+                hypotheses: beam_hyps,
+            });
+        } else {
+            self.prev_beam = None;
+        }
+
+        let last_tok = last_ws_token(final_word.as_str());
+        let last_tok_or = if last_tok.is_empty() { final_word.as_str() } else { last_tok };
+        let last_alpha = alpha_lower_only(last_tok_or, self.alloc);
+        if !last_alpha.is_empty() {
+            if !str_contains_space(final_word.as_str())
+                && self.lexicon.exact_word_id(last_alpha.as_str()).is_some()
+            {
+                self.observe_committed_word_calibration(last_alpha.as_str());
+            }
+            let p_ref: Option<&str> = match &self.prev_word_lower {
+                Some(s) => Some(s.as_str()),
+                None => None,
+            };
+            self.personal_lm.record_transition(p_ref, final_word.as_str());
+            self.prev2_word_lower = self.prev_word_lower.take();
+            self.prev_word_lower = Some(last_alpha);
+        }
+
+        // Record alternatives for 1-tap `↻` Retry/Cycle button
+        let mut cycle_alts: Vec<String> = Vec::with_capacity(self.candidates.len() + 2, self.alloc);
+        cycle_alts.push(final_word);
+        for ci in 0..self.candidates.len() {
+            let ct = self.candidates[ci].text.as_str();
+            if !vec_contains_str(&cycle_alts, ct) {
+                cycle_alts.push(String::from(ct, self.alloc));
+            }
+        }
+        if !vec_contains_str(&cycle_alts, orig.as_str()) {
+            cycle_alts.push(orig);
+        }
+        if cycle_alts.len() > 1 {
+            let mut d_str = String::with_capacity(4, self.alloc);
+            d_str.push(delim);
+            self.last_committed_word = Some(LastCommittedWord {
+                alternatives: cycle_alts,
+                current_idx: 0,
+                delim: d_str,
+            });
+        } else {
+            self.last_committed_word = None;
+        }
+
+        self.active_raw.clear();
+        self.active_taps.clear();
+        self.candidates.clear();
+        self.showing_next_word_preds = false;
+    }
+
+    pub fn cycle_last_word(&mut self) -> &str {
+        let mut res = self.empty_action();
+
+        if !self.active_raw.is_empty() {
+            for ci in 0..self.candidates.len() {
+                if self.candidates[ci].text.as_str() != self.active_raw.as_str() {
+                    return self.accept_candidate(ci);
+                }
+            }
+            return self.write_action_json(res);
+        }
+
+        let mut did_swap = false;
+        let mut old_del_chars: usize = 0;
+        let mut replacement = String::new(self.alloc);
+        if let Some(last) = &mut self.last_committed_word {
+            if last.alternatives.len() > 1 {
+                let old_word = last.alternatives[last.current_idx].as_str();
+                let next_idx = (last.current_idx + 1) % last.alternatives.len();
+                let new_word = last.alternatives[next_idx].as_str();
+                let delim = last.delim.as_str();
+                old_del_chars = str_char_count(old_word) + str_char_count(delim);
+                replacement.push_str(new_word);
+                replacement.push_str(delim);
+                last.current_idx = next_idx;
+                did_swap = true;
+            }
+        }
+        if did_swap {
+            str_pop_chars(&mut self.context_tail, old_del_chars);
+            self.context_tail.push_str(replacement.as_str());
+            res.delete_back = old_del_chars;
+            res.insert = replacement;
+            self.last_autocorrect_undo = None;
+            self.just_swiped = None;
+            self.prev_beam = None;
+            self.prev_word_lower = extract_last_completed_word(self.context_tail.as_str(), self.alloc);
+            self.update_auto_shift_from_tail();
+            self.populate_next_word_candidates();
+        }
+        self.write_action_json(res)
+    }
+
+    fn populate_next_word_candidates(&mut self) {
+        if !self.active_raw.is_empty() || self.just_swiped.is_some() {
+            return;
+        }
+        if classify_context(self.context_tail.as_str(), "") == TypingContextMode::StructuredLiteral
+            && !self.context_tail.as_str().ends_with(" ")
+        {
+            self.candidates.clear();
+            self.showing_next_word_preds = false;
+            return;
+        }
+        let trimmed = self.context_tail.as_str().trim_end_matches(" ");
+        let ends_sent = trimmed.is_empty()
+            || trimmed.ends_with(".")
+            || trimmed.ends_with("!")
+            || trimmed.ends_with("?")
+            || trimmed.ends_with("\n");
+        let is_sentence_start = self.shift != ShiftState::Lower && ends_sent;
+        let p2: Option<&str> = match &self.prev2_word_lower {
+            Some(s) => Some(s.as_str()),
+            None => None,
+        };
+        let p1: Option<&str> = match &self.prev_word_lower {
+            Some(s) => Some(s.as_str()),
+            None => None,
+        };
+        let preds = self.lexicon.predict_next_words(
+            p2,
+            p1,
+            &self.personal_lm,
+            is_sentence_start,
+            self.alloc,
+        );
+        self.candidates.clear();
+        for i in 0..preds.len() {
+            self.candidates.push(Candidate {
+                text: preds[i].clone(),
+                score: 1.0,
+                is_literal: false,
+                auto_commit_eligible: false,
+            });
+        }
+        self.showing_next_word_preds = !self.candidates.is_empty();
+    }
+
+    fn recompute_candidates(&mut self) {
+        self.showing_next_word_preds = false;
+        if self.active_raw.is_empty() {
+            self.populate_next_word_candidates();
+            return;
+        }
+        if classify_context(self.context_tail.as_str(), self.active_raw.as_str())
+            == TypingContextMode::StructuredLiteral
+        {
+            self.candidates.clear();
+            self.candidates.push(Candidate {
+                text: self.active_raw.clone(),
+                score: 10.0,
+                is_literal: true,
+                auto_commit_eligible: false,
+            });
+            return;
+        }
+        let cal_opt: Option<&ThumbCalibrator> = if self.calibrator.enabled {
+            Some(&self.calibrator)
+        } else {
+            None
+        };
+        let p1: Option<&str> = match &self.prev_word_lower {
+            Some(s) => Some(s.as_str()),
+            None => None,
+        };
+        self.candidates = decode(
+            &self.layout,
+            &self.lexicon,
+            &self.personal_lm,
+            cal_opt,
+            self.active_taps.as_slice(),
+            self.active_raw.as_str(),
+            self.active_initial_shift,
+            self.active_all_caps,
+            p1,
+            self.alloc,
+        );
+    }
+
+    fn update_auto_shift_from_tail(&mut self) {
+        if self.shift == ShiftState::CapsLock || !self.active_raw.is_empty() {
+            return;
+        }
+        // Auto-capitalization disabled per user preference; manual Shift/CapsLock work normally.
+        self.shift = ShiftState::Lower;
+    }
+
+    fn shift_name(&self) -> &static str {
+        match self.shift {
+            ShiftState::Lower => "lower",
+            ShiftState::ShiftOnce => "shift",
+            ShiftState::CapsLock => "caps",
+        }
+    }
+
+    fn write_action_json(&mut self, res: ActionResult) -> &str {
+        let mut s = String::with_capacity(420, self.alloc);
+        s.push_str("{\"delete_back\":");
+        push_usize_dec(&mut s, res.delete_back, self.alloc);
+        s.push_str(",\"insert\":\"");
+        push_json_escaped_str(&mut s, res.insert.as_str());
+        s.push_str("\",\"cursor_delta\":");
+        push_i32_dec(&mut s, res.cursor_delta, self.alloc);
+        s.push_str(",\"globe\":");
+        s.push_str(if res.trigger_globe { "true" } else { "false" });
+        s.push_str(",\"layout_changed\":");
+        s.push_str(if res.layout_changed { "true" } else { "false" });
+        s.push_str(",\"shift\":\"");
+        s.push_str(self.shift_name());
+        s.push_str("\",\"active_word\":\"");
+        push_json_escaped_str(&mut s, self.active_raw.as_str());
+        s.push_str("\",\"swiped\":");
+        s.push_str(if self.just_swiped.is_some() { "true" } else { "false" });
+        s.push_str(",\"auto_index\":");
+        let top_auto = !self.candidates.is_empty() && self.candidates[0].auto_commit_eligible;
+        let auto_idx = if self.just_swiped.is_some() || (self.autocorrect_enabled && top_auto) {
+            "0"
+        } else {
+            "-1"
+        };
+        s.push_str(auto_idx);
+        s.push_str(",\"candidates\":[");
+        for i in 0..self.candidates.len() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push('"');
+            push_json_escaped_str(&mut s, self.candidates[i].text.as_str());
+            s.push('"');
+        }
+        s.push_str("],\"posture\":\"");
+        s.push_str(self.calibrator.current_posture.short_name());
+        s.push_str("\",\"debug_note\":\"");
+        push_json_escaped_str(&mut s, self.last_debug_note.as_str());
+        s.push_str("\"}");
+        self.last_json_response = s;
+        self.last_json_response.as_str()
+    }
+
+    fn last_bytes(&self) -> CrispBytes {
+        let b = self.last_json_response.as_bytes();
+        CrispBytes {
+            ptr: b.as_ptr(),
+            len: b.len(),
+        }
+    }
+}
+
+fn empty_bytes() -> CrispBytes {
+    CrispBytes {
+        ptr: null_ptr::<u8>(),
+        len: 0,
+    }
+}
+
+unsafe fn bytes_to_str(ptr: Ptr<u8>, len: usize) -> Option<&str> {
+    if ptr.is_null() || len == 0 {
+        return Some("");
+    }
+    let slice: &[u8] = slice_from_raw::<u8>(ptr, len as isize);
+    match str::from_utf8(slice) {
+        Ok(s) => Some(s),
+        Err(_) => None,
+    }
+}
+
+// ============================================================================
+// C-ABI FFI Exports (auto-bindgen'd to `aria-core/include/crispkey.h`)
+// ============================================================================
+
+#[export(c, "crispkey_create")]
+pub fn crispkey_create() -> Ptr<CrispEngine> {
+    let heap = std::ffi::heap();
+    let raw = heap.raw_alloc(size_of::<CrispEngine>(), align_of::<CrispEngine>());
+    if raw.is_null() {
+        return null_ptr::<CrispEngine>();
+    }
+    let p = raw.cast::<CrispEngine>();
+    unsafe {
+        p.store(CrispEngine::new(heap));
+    }
+    p
+}
+
+#[export(c, "crispkey_destroy")]
+pub unsafe fn crispkey_destroy(engine: Ptr<CrispEngine>) {
+    if engine.is_null() {
+        return;
+    }
+    engine.drop_in_place();
+    std::ffi::heap().raw_free(
+        engine.cast::<u8>(),
+        size_of::<CrispEngine>(),
+        align_of::<CrispEngine>(),
+    );
+}
+
+#[export(c, "crispkey_on_tap")]
+pub unsafe fn crispkey_on_tap(
+    engine: Ptr<CrispEngine>,
+    x: f32,
+    y: f32,
+    drift: f32,
+    timestamp_ms: u64,
+    is_long_press: bool,
+) -> CrispBytes {
+    if engine.is_null() {
+        return empty_bytes();
+    }
+    let eng = engine.get_mut();
+    let _ = eng.on_tap(x, y, drift, timestamp_ms, is_long_press);
+    eng.last_bytes()
+}
+
+#[export(c, "crispkey_on_swipe")]
+pub unsafe fn crispkey_on_swipe(
+    engine: Ptr<CrispEngine>,
+    xy_points: Ptr<f32>,
+    point_count: usize,
+    timestamp_ms: u64,
+) -> CrispBytes {
+    if engine.is_null() || xy_points.is_null() || point_count < 3 {
+        return empty_bytes();
+    }
+    let eng = engine.get_mut();
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(point_count, eng.alloc);
+    let raw: &[f32] = slice_from_raw::<f32>(xy_points, (point_count * 2) as isize);
+    let mut i: usize = 0;
+    while i < point_count {
+        pts.push((raw[i * 2], raw[i * 2 + 1]));
+        i += 1;
+    }
+    let _ = eng.on_swipe(pts.as_slice(), timestamp_ms);
+    eng.last_bytes()
+}
+
+#[export(c, "crispkey_accept_candidate")]
+pub unsafe fn crispkey_accept_candidate(engine: Ptr<CrispEngine>, slot_index: usize) -> CrispBytes {
+    if engine.is_null() {
+        return empty_bytes();
+    }
+    let eng = engine.get_mut();
+    let _ = eng.accept_candidate(slot_index);
+    eng.last_bytes()
+}
+
+#[export(c, "crispkey_cycle_last_word")]
+pub unsafe fn crispkey_cycle_last_word(engine: Ptr<CrispEngine>) -> CrispBytes {
+    if engine.is_null() {
+        return empty_bytes();
+    }
+    let eng = engine.get_mut();
+    let _ = eng.cycle_last_word();
+    eng.last_bytes()
+}
+
+#[export(c, "crispkey_on_backspace_scrub")]
+pub unsafe fn crispkey_on_backspace_scrub(engine: Ptr<CrispEngine>, delta_x_norm: f32) -> CrispBytes {
+    if engine.is_null() {
+        return empty_bytes();
+    }
+    let eng = engine.get_mut();
+    let _ = eng.on_backspace_scrub(delta_x_norm);
+    eng.last_bytes()
+}
+
+#[export(c, "crispkey_on_spacebar_trackpad")]
+pub unsafe fn crispkey_on_spacebar_trackpad(engine: Ptr<CrispEngine>, delta_x_norm: f32) -> i32 {
+    if engine.is_null() {
+        return 0;
+    }
+    let eng = engine.get_mut();
+    eng.on_spacebar_trackpad(delta_x_norm)
+}
+
+#[export(c, "crispkey_sync_context")]
+pub unsafe fn crispkey_sync_context(engine: Ptr<CrispEngine>, ptr: Ptr<u8>, len: usize) {
+    if engine.is_null() {
+        return;
+    }
+    let eng = engine.get_mut();
+    if let Some(s) = bytes_to_str(ptr, len) {
+        eng.sync_context(s);
+    }
+}
+
+#[export(c, "crispkey_export_layout_json")]
+pub unsafe fn crispkey_export_layout_json(engine: Ptr<CrispEngine>) -> CrispBytes {
+    if engine.is_null() {
+        return empty_bytes();
+    }
+    let eng = engine.get_mut();
+    let _ = eng.export_layout_json();
+    eng.last_bytes()
+}
+
+#[export(c, "crispkey_set_autocorrect")]
+pub unsafe fn crispkey_set_autocorrect(engine: Ptr<CrispEngine>, enabled: bool) {
+    if engine.is_null() {
+        return;
+    }
+    let eng = engine.get_mut();
+    eng.set_autocorrect(enabled);
+}
+
+#[export(c, "crispkey_set_swipe_enabled")]
+pub unsafe fn crispkey_set_swipe_enabled(engine: Ptr<CrispEngine>, enabled: bool) {
+    if engine.is_null() {
+        return;
+    }
+    let eng = engine.get_mut();
+    eng.set_swipe_enabled(enabled);
+}
+
+#[export(c, "crispkey_set_research_flags")]
+pub unsafe fn crispkey_set_research_flags(
+    engine: Ptr<CrispEngine>,
+    elliptical: bool,
+    dynamic_targets: bool,
+    retroactive_beam: bool,
+) {
+    if engine.is_null() {
+        return;
+    }
+    let eng = engine.get_mut();
+    eng.set_research_flags(elliptical, dynamic_targets, retroactive_beam);
+}
+
+#[export(c, "crispkey_learn_word")]
+pub unsafe fn crispkey_learn_word(engine: Ptr<CrispEngine>, ptr: Ptr<u8>, len: usize) {
+    if engine.is_null() {
+        return;
+    }
+    let eng = engine.get_mut();
+    if let Some(s) = bytes_to_str(ptr, len) {
+        eng.learn_word(s);
+    }
+}
+
+#[export(c, "crispkey_remove_word")]
+pub unsafe fn crispkey_remove_word(engine: Ptr<CrispEngine>, ptr: Ptr<u8>, len: usize) {
+    if engine.is_null() {
+        return;
+    }
+    let eng = engine.get_mut();
+    if let Some(s) = bytes_to_str(ptr, len) {
+        eng.remove_word(s);
+    }
+}
+
+#[export(c, "crispkey_export_user_lm")]
+pub unsafe fn crispkey_export_user_lm(engine: Ptr<CrispEngine>) -> CrispBytes {
+    if engine.is_null() {
+        return empty_bytes();
+    }
+    let eng = engine.get_mut();
+    let _ = eng.export_personal_lm();
+    eng.last_bytes()
+}
+
+#[export(c, "crispkey_import_user_lm")]
+pub unsafe fn crispkey_import_user_lm(engine: Ptr<CrispEngine>, ptr: Ptr<u8>, len: usize) {
+    if engine.is_null() {
+        return;
+    }
+    let eng = engine.get_mut();
+    if let Some(s) = bytes_to_str(ptr, len) {
+        eng.import_personal_lm(s);
+    }
+}
+
+#[export(c, "crispkey_export_calibration_tsv")]
+pub unsafe fn crispkey_export_calibration_tsv(engine: Ptr<CrispEngine>) -> CrispBytes {
+    if engine.is_null() {
+        return empty_bytes();
+    }
+    let eng = engine.get_mut();
+    let _ = eng.export_calibration_tsv();
+    eng.last_bytes()
+}
+
+#[export(c, "crispkey_import_calibration_tsv")]
+pub unsafe fn crispkey_import_calibration_tsv(engine: Ptr<CrispEngine>, ptr: Ptr<u8>, len: usize) {
+    if engine.is_null() {
+        return;
+    }
+    let eng = engine.get_mut();
+    if let Some(s) = bytes_to_str(ptr, len) {
+        eng.import_calibration_tsv(s);
+    }
+}
+
+#[export(c, "crispkey_reset_calibration")]
+pub unsafe fn crispkey_reset_calibration(engine: Ptr<CrispEngine>) {
+    if engine.is_null() {
+        return;
+    }
+    let eng = engine.get_mut();
+    eng.reset_calibration();
+}
+
+#[export(c, "crispkey_word_count")]
+pub unsafe fn crispkey_word_count(engine: Ptr<CrispEngine>) -> usize {
+    if engine.is_null() {
+        return 0;
+    }
+    engine.get().word_count()
+}
+
+// ============================================================================
+// Tests (run via `aria test`)
+// ============================================================================
+
+fn tap_char(eng: &mut CrispEngine, ch: char, ts: u64) {
+    let xy = eng.layout.key_center_for_char(ch).expect("char key missing");
+    let _ = eng.on_tap(xy.0, xy.1, 0.0, ts, false);
+}
+
+fn tap_space(eng: &mut CrispEngine, ts: u64) -> String {
+    let alloc = eng.alloc;
+    let s = eng.on_tap(0.5, 0.88, 0.0, ts, false);
+    String::from(s, alloc)
+}
+
+fn tap_backspace(eng: &mut CrispEngine, ts: u64) -> String {
+    let alloc = eng.alloc;
+    let s = eng.on_tap(0.94, 0.62, 0.0, ts, false);
+    String::from(s, alloc)
+}
+
+#[test]
+fn test_lexicon_loads_and_exact_words_dont_corrupt() {
+    let mut eng = CrispEngine::new(std::ffi::heap());
+    assert!(eng.word_count() > 25000);
+
+    // Regression: `fill` must NOT be autocorrected to `I'll`!
+    tap_char(&mut eng, 'f', 100);
+    tap_char(&mut eng, 'i', 200);
+    tap_char(&mut eng, 'l', 300);
+    tap_char(&mut eng, 'l', 400);
+    let sp = tap_space(&mut eng, 500);
+    assert!(sp.as_str().contains("\"delete_back\":0"));
+
+    // Regression: `font` must NOT be autocorrected to `don't`!
+    tap_char(&mut eng, 'f', 600);
+    tap_char(&mut eng, 'o', 700);
+    tap_char(&mut eng, 'n', 800);
+    tap_char(&mut eng, 't', 900);
+    let sp2 = tap_space(&mut eng, 1000);
+    assert!(sp2.as_str().contains("\"delete_back\":0"));
+}
+
+#[test]
+fn test_autocorrect_typo_and_undo() {
+    let mut eng = CrispEngine::new(std::ffi::heap());
+    // Type `teh` -> autocorrects to `the `
+    tap_char(&mut eng, 't', 100);
+    tap_char(&mut eng, 'e', 200);
+    tap_char(&mut eng, 'h', 300);
+    let sp = tap_space(&mut eng, 400);
+    assert!(sp.as_str().contains("\"insert\":\"the \""));
+
+    // 1-tap backspace undoes to `teh `
+    let bk = tap_backspace(&mut eng, 500);
+    assert!(bk.as_str().contains("\"insert\":\"teh \""));
+}
+
+#[test]
+fn test_retroactive_confusable_and_no_oov_revert() {
+    let mut eng = CrispEngine::new(std::ffi::heap());
+    // `were ` + `going ` -> retroactively fixes `were` to `we're`!
+    tap_char(&mut eng, 'w', 100);
+    tap_char(&mut eng, 'e', 200);
+    tap_char(&mut eng, 'r', 300);
+    tap_char(&mut eng, 'e', 400);
+    let _ = tap_space(&mut eng, 500);
+
+    tap_char(&mut eng, 'g', 600);
+    tap_char(&mut eng, 'o', 700);
+    tap_char(&mut eng, 'i', 800);
+    tap_char(&mut eng, 'n', 900);
+    tap_char(&mut eng, 'g', 1000);
+    let sp = tap_space(&mut eng, 1100);
+    assert!(sp.as_str().contains("we're going "));
+    assert!(sp.as_str().contains("RETRO:were→we're"));
+
+    // Regression (Build 36): `enojis ` autocorrects to `emojis ` and following word must NOT revert it!
+    eng.sync_context("");
+    tap_char(&mut eng, 'e', 2000);
+    tap_char(&mut eng, 'n', 2100);
+    tap_char(&mut eng, 'o', 2200);
+    tap_char(&mut eng, 'j', 2300);
+    tap_char(&mut eng, 'i', 2400);
+    tap_char(&mut eng, 's', 2500);
+    let _ = tap_space(&mut eng, 2600);
+    tap_char(&mut eng, 'f', 2700);
+    tap_char(&mut eng, 'o', 2800);
+    tap_char(&mut eng, 'r', 2900);
+    let sp_for = tap_space(&mut eng, 3000);
+    assert!(!sp_for.as_str().contains("enojis"));
+}
+
+#[test]
+fn test_smart_punctuation_and_utf8_reattach() {
+    let mut eng = CrispEngine::new(std::ffi::heap());
+    eng.sync_context("hello ");
+    // Switch to symbols and tap `.` -> deletes trailing space and attaches `.`
+    let _ = eng.on_tap(0.09, 0.88, 0.0, 100, false); // 123
+    let dot_xy = eng.layout.key_center_for_char('.').expect("dot missing");
+    let dot_res = eng.on_tap(dot_xy.0, dot_xy.1, 0.0, 200, false);
+    assert!(dot_res.contains("\"delete_back\":1"));
+    assert!(dot_res.contains("\"insert\":\".\""));
+
+    // UTF-8 safe reattachment after multi-byte emoji `🦀`
+    eng.sync_context("🦀 rust");
+    assert!(eng.active_raw.as_str() == "rust");
+}
+
+#[test]
+fn test_explicit_learn_and_remove_word() {
+    let mut eng = CrispEngine::new(std::ffi::heap());
+    assert!(eng.lexicon.exact_word_id("crispkeyz").is_none());
+    eng.learn_word("crispkeyz");
+    assert!(eng.lexicon.exact_word_id("crispkeyz").is_some());
+    eng.remove_word("crispkeyz");
+    assert!(eng.lexicon.exact_word_id("crispkeyz").is_none());
+}
+
+#[test]
+fn test_cycle_last_word_survives_sync_context_and_inline_emoji() {
+    let mut eng = CrispEngine::new(std::ffi::heap());
+    // Type `teh ` -> `the `, then cycle with `↻` even after sync_context echoes!
+    tap_char(&mut eng, 't', 100);
+    tap_char(&mut eng, 'e', 200);
+    tap_char(&mut eng, 'h', 300);
+    let sp = tap_space(&mut eng, 400);
+    assert!(sp.as_str().contains("\"insert\":\"the \""));
+    eng.sync_context("the ");
+    let alloc = eng.alloc;
+    let c1 = String::from(eng.cycle_last_word(), alloc);
+    assert!(c1.as_str().contains("\"delete_back\":4"));
+
+    // Inline `::fire:` expands to `🔥`
+    eng.sync_context("");
+    let _ = eng.on_tap(0.09, 0.88, 0.0, 500, false); // symbols
+    let colon_xy = eng.layout.key_center_for_char(':').expect("colon missing");
+    let _ = eng.on_tap(colon_xy.0, colon_xy.1, 0.0, 600, false);
+    let _ = eng.on_tap(colon_xy.0, colon_xy.1, 0.0, 700, false);
+    let _ = eng.on_tap(0.09, 0.88, 0.0, 800, false); // back to alpha
+    tap_char(&mut eng, 'f', 900);
+    tap_char(&mut eng, 'i', 1000);
+    tap_char(&mut eng, 'r', 1100);
+    tap_char(&mut eng, 'e', 1200);
+    let _ = eng.on_tap(0.09, 0.88, 0.0, 1300, false); // symbols
+    let colon2_xy = eng.layout.key_center_for_char(':').expect("colon missing");
+    let res = eng.on_tap(colon2_xy.0, colon2_xy.1, 0.0, 1400, false);
+    assert!(res.contains("🔥"));
+}
+
+#[test]
+fn test_swipe_and_layout_json() {
+    let mut eng = CrispEngine::new(std::ffi::heap());
+    let layout_json = eng.export_layout_json();
+    assert!(layout_json.contains("\"keys\":["));
+    assert!(layout_json.contains("\"kind\":\"space\""));
+
+    // Swipe path t -> h -> e
+    let pt = eng.layout.key_center_for_char('t').expect("t");
+    let ph = eng.layout.key_center_for_char('h').expect("h");
+    let pe = eng.layout.key_center_for_char('e').expect("e");
+    let pts: [(f32, f32); 5] = [
+        pt,
+        ((pt.0 + ph.0) * 0.5, (pt.1 + ph.1) * 0.5),
+        ph,
+        ((ph.0 + pe.0) * 0.5, (ph.1 + pe.1) * 0.5),
+        pe,
+    ];
+    let sw = eng.on_swipe(&pts, 500);
+    assert!(sw.contains("\"swiped\":true"));
+    assert!(sw.contains("\"insert\":\"the\""));
+}

@@ -1,0 +1,610 @@
+// Bitmask-POPCNT Succinct Arena Trie (20 bytes/node) + 36,000+ Word Morphological Expander
+// + Trigram/Bigram Pre-Tap Next-Word Predictor.
+
+use corpus_words;
+use dict_data;
+use personal_lm::PersonalLM;
+
+pub const NO_WORD: u32 = 0xFFFF_FFFF;
+pub const NEG_INF: f32 = -1_000_000.0;
+
+#[derive(Clone, Copy)]
+pub struct TrieNode {
+    pub child_mask: u32,
+    pub edge_offset: u32,
+    pub word_id: u32,
+    pub best_completion_id: u32,
+    pub max_subtree_score: f32,
+}
+
+impl TrieNode {
+    pub fn empty() -> TrieNode {
+        TrieNode {
+            child_mask: 0,
+            edge_offset: 0,
+            word_id: NO_WORD,
+            best_completion_id: NO_WORD,
+            max_subtree_score: NEG_INF,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct WordEntry {
+    pub canonical: String,
+    pub display: String,
+    pub log_freq: f32,
+    pub is_user_word: bool,
+    pub removed: bool,
+    pub collapsed_len: u8,
+    pub has_double_letter: bool,
+}
+
+pub struct Lexicon {
+    pub nodes: Vec<TrieNode>,
+    pub edge_pool: Vec<u32>,
+    pub words: Vec<WordEntry>,
+    pub swipe_buckets: Vec<Vec<u32>>,
+    pub alloc: Alloc,
+}
+
+fn default_display(raw: &str) -> Option<&static str> {
+    for i in 0..dict_data::CONTRACTIONS_AND_CASING.len() {
+        let pair = dict_data::CONTRACTIONS_AND_CASING[i];
+        if pair.0 == raw {
+            return Some(pair.1);
+        }
+    }
+    None
+}
+
+impl Lexicon {
+    pub fn new(alloc: Alloc) -> Lexicon {
+        let mut buckets: Vec<Vec<u32>> = Vec::with_capacity(26 * 26, alloc);
+        for _ in 0..(26 * 26) {
+            buckets.push(Vec::new(alloc));
+        }
+        let mut lex = Lexicon {
+            nodes: Vec::with_capacity(68_000, alloc),
+            edge_pool: Vec::with_capacity(150_000, alloc),
+            words: Vec::with_capacity(38_000, alloc),
+            swipe_buckets: buckets,
+            alloc,
+        };
+        lex.nodes.push(TrieNode::empty()); // root = 0
+
+        let mut rank: usize = 0;
+
+        // 1. Real conversational frequency-ranked 25,000-word English corpus first
+        lex.add_word_list(corpus_words::CORPUS_FREQ_WORDS, 0.0, &mut rank);
+        // 2. Tech / slang / brand / morphological roots
+        lex.add_word_list(dict_data::PLAIN_WORDS, 0.0, &mut rank);
+
+        let mut it = dict_data::VERBS_PLAIN.split_whitespace();
+        while let Some(v) = it.next() {
+            lex.add_ranked(v, 0.0, &mut rank);
+            lex.add_ranked(format!(alloc, "{}s", v).as_str(), 0.18, &mut rank);
+            lex.add_ranked(format!(alloc, "{}ed", v).as_str(), 0.16, &mut rank);
+            lex.add_ranked(format!(alloc, "{}ing", v).as_str(), 0.14, &mut rank);
+            lex.add_ranked(format!(alloc, "{}er", v).as_str(), 0.42, &mut rank);
+        }
+
+        let mut it2 = dict_data::VERBS_SILENT_E.split_whitespace();
+        while let Some(v) = it2.next() {
+            if v.len() >= 2 {
+                let stem = &v[0..v.len() - 1];
+                lex.add_ranked(v, 0.0, &mut rank);
+                lex.add_ranked(format!(alloc, "{}s", v).as_str(), 0.18, &mut rank);
+                lex.add_ranked(format!(alloc, "{}d", v).as_str(), 0.16, &mut rank);
+                lex.add_ranked(format!(alloc, "{}ing", stem).as_str(), 0.14, &mut rank);
+                lex.add_ranked(format!(alloc, "{}r", v).as_str(), 0.42, &mut rank);
+            }
+        }
+
+        let mut it3 = dict_data::VERBS_SIBILANT.split_whitespace();
+        while let Some(v) = it3.next() {
+            lex.add_ranked(v, 0.0, &mut rank);
+            lex.add_ranked(format!(alloc, "{}es", v).as_str(), 0.20, &mut rank);
+            lex.add_ranked(format!(alloc, "{}ed", v).as_str(), 0.18, &mut rank);
+            lex.add_ranked(format!(alloc, "{}ing", v).as_str(), 0.15, &mut rank);
+        }
+
+        let mut it4 = dict_data::VERBS_Y.split_whitespace();
+        while let Some(v) = it4.next() {
+            if v.len() >= 2 {
+                let stem = &v[0..v.len() - 1];
+                lex.add_ranked(v, 0.0, &mut rank);
+                lex.add_ranked(format!(alloc, "{}ies", stem).as_str(), 0.20, &mut rank);
+                lex.add_ranked(format!(alloc, "{}ied", stem).as_str(), 0.18, &mut rank);
+                lex.add_ranked(format!(alloc, "{}ing", v).as_str(), 0.15, &mut rank);
+            }
+        }
+
+        let mut it5 = dict_data::VERBS_DOUBLE.split_whitespace();
+        while let Some(v) = it5.next() {
+            if v.len() >= 2 {
+                let last = &v[v.len() - 1..v.len()];
+                lex.add_ranked(v, 0.0, &mut rank);
+                lex.add_ranked(format!(alloc, "{}s", v).as_str(), 0.18, &mut rank);
+                lex.add_ranked(format!(alloc, "{}{}ed", v, last).as_str(), 0.18, &mut rank);
+                lex.add_ranked(format!(alloc, "{}{}ing", v, last).as_str(), 0.15, &mut rank);
+            }
+        }
+
+        let mut it6 = dict_data::NOUNS_PLAIN.split_whitespace();
+        while let Some(n) = it6.next() {
+            lex.add_ranked(n, 0.05, &mut rank);
+            lex.add_ranked(format!(alloc, "{}s", n).as_str(), 0.20, &mut rank);
+        }
+
+        let mut it7 = dict_data::NOUNS_Y.split_whitespace();
+        while let Some(n) = it7.next() {
+            if n.len() >= 2 {
+                let stem = &n[0..n.len() - 1];
+                lex.add_ranked(n, 0.05, &mut rank);
+                lex.add_ranked(format!(alloc, "{}ies", stem).as_str(), 0.22, &mut rank);
+            }
+        }
+
+        let mut it8 = dict_data::NOUNS_ES.split_whitespace();
+        while let Some(n) = it8.next() {
+            lex.add_ranked(n, 0.05, &mut rank);
+            lex.add_ranked(format!(alloc, "{}es", n).as_str(), 0.22, &mut rank);
+        }
+
+        let mut it9 = dict_data::ADJ_GRAD.split_whitespace();
+        while let Some(a) = it9.next() {
+            lex.add_ranked(a, 0.05, &mut rank);
+            lex.add_ranked(format!(alloc, "{}er", a).as_str(), 0.30, &mut rank);
+            lex.add_ranked(format!(alloc, "{}est", a).as_str(), 0.36, &mut rank);
+            lex.add_ranked(format!(alloc, "{}ly", a).as_str(), 0.20, &mut rank);
+            lex.add_ranked(format!(alloc, "{}ness", a).as_str(), 0.48, &mut rank);
+        }
+
+        let mut it10 = dict_data::ADJ_E.split_whitespace();
+        while let Some(a) = it10.next() {
+            lex.add_ranked(a, 0.05, &mut rank);
+            lex.add_ranked(format!(alloc, "{}r", a).as_str(), 0.30, &mut rank);
+            lex.add_ranked(format!(alloc, "{}st", a).as_str(), 0.36, &mut rank);
+            lex.add_ranked(format!(alloc, "{}ly", a).as_str(), 0.20, &mut rank);
+            lex.add_ranked(format!(alloc, "{}ness", a).as_str(), 0.48, &mut rank);
+        }
+
+        let mut it11 = dict_data::ADJ_Y.split_whitespace();
+        while let Some(a) = it11.next() {
+            if a.len() >= 2 {
+                let stem = &a[0..a.len() - 1];
+                lex.add_ranked(a, 0.05, &mut rank);
+                lex.add_ranked(format!(alloc, "{}ier", stem).as_str(), 0.32, &mut rank);
+                lex.add_ranked(format!(alloc, "{}iest", stem).as_str(), 0.38, &mut rank);
+                lex.add_ranked(format!(alloc, "{}ily", stem).as_str(), 0.26, &mut rank);
+                lex.add_ranked(format!(alloc, "{}iness", stem).as_str(), 0.50, &mut rank);
+            }
+        }
+
+        let mut it12 = dict_data::ADJ_LY.split_whitespace();
+        while let Some(a) = it12.next() {
+            lex.add_ranked(a, 0.08, &mut rank);
+            lex.add_ranked(format!(alloc, "{}ly", a).as_str(), 0.18, &mut rank);
+        }
+
+        let mut it13 = dict_data::EXTRA_NOUNS_20K.split_whitespace();
+        while let Some(n) = it13.next() {
+            lex.add_ranked(n, 0.14, &mut rank);
+            lex.add_ranked(format!(alloc, "{}s", n).as_str(), 0.28, &mut rank);
+        }
+
+        let mut it14 = dict_data::NESS_LESS_FUL_ROOTS.split_whitespace();
+        while let Some(b) = it14.next() {
+            lex.add_ranked(format!(alloc, "{}less", b).as_str(), 0.24, &mut rank);
+            lex.add_ranked(format!(alloc, "{}lessly", b).as_str(), 0.38, &mut rank);
+            lex.add_ranked(format!(alloc, "{}ful", b).as_str(), 0.22, &mut rank);
+            lex.add_ranked(format!(alloc, "{}fully", b).as_str(), 0.32, &mut rank);
+        }
+
+        for p_idx in 0..dict_data::PREFIX_FAMILIES.len() {
+            let fam = dict_data::PREFIX_FAMILIES[p_idx];
+            let pref = fam.0;
+            let mut bit = fam.1.split_whitespace();
+            while let Some(b) = bit.next() {
+                let pb = format!(alloc, "{}{}", pref, b);
+                lex.add_ranked(pb.as_str(), 0.20, &mut rank);
+                let s = pb.as_str();
+                let skip = s.ends_with("s")
+                    || s.ends_with("ed")
+                    || s.ends_with("en")
+                    || s.ends_with("ing")
+                    || s.ends_with("ly")
+                    || s.ends_with("able")
+                    || s.ends_with("ness")
+                    || s.ends_with("ion")
+                    || s.ends_with("ment");
+                if !skip {
+                    lex.add_ranked(format!(alloc, "{}s", s).as_str(), 0.32, &mut rank);
+                    if s.ends_with("e") && s.len() >= 2 {
+                        let stem = &s[0..s.len() - 1];
+                        lex.add_ranked(format!(alloc, "{}d", s).as_str(), 0.32, &mut rank);
+                        lex.add_ranked(format!(alloc, "{}ing", stem).as_str(), 0.30, &mut rank);
+                    } else {
+                        lex.add_ranked(format!(alloc, "{}ed", s).as_str(), 0.32, &mut rank);
+                        lex.add_ranked(format!(alloc, "{}ing", s).as_str(), 0.30, &mut rank);
+                    }
+                }
+            }
+        }
+
+        for i in 0..dict_data::CONTRACTIONS_AND_CASING.len() {
+            let pair = dict_data::CONTRACTIONS_AND_CASING[i];
+            lex.insert_word(pair.0, pair.1, -0.42, false);
+        }
+
+        lex.compact_edges();
+        lex.nodes.shrink_to_fit();
+        lex.words.shrink_to_fit();
+        lex
+    }
+
+    fn add_word_list(&mut self, list: &str, penalty: f32, rank: &mut usize) {
+        let mut it = list.split_whitespace();
+        while let Some(w) = it.next() {
+            self.add_ranked(w, penalty, rank);
+        }
+    }
+
+    fn add_ranked(&mut self, w: &str, penalty: f32, rank: &mut usize) {
+        let base_lf = -0.34 * (((*rank as f32) + 1.0).ln()) - penalty;
+        *rank += 1;
+        let disp: &str = match default_display(w) {
+            Some(d) => d,
+            None => w,
+        };
+        self.insert_word(w, disp, base_lf, false);
+    }
+
+    pub fn compact_edges(&mut self) {
+        let mut total_live: usize = 0;
+        for i in 0..self.nodes.len() {
+            total_live += self.nodes[i].child_mask.count_ones() as usize;
+        }
+        let mut tight: Vec<u32> = Vec::with_capacity(total_live + 64, self.alloc);
+        for i in 0..self.nodes.len() {
+            let cnt = self.nodes[i].child_mask.count_ones() as usize;
+            if cnt == 0 {
+                self.nodes[i].edge_offset = 0;
+                continue;
+            }
+            let old_off = self.nodes[i].edge_offset as usize;
+            let new_off = tight.len() as u32;
+            for r in 0..cnt {
+                tight.push(self.edge_pool[old_off + r]);
+            }
+            self.nodes[i].edge_offset = new_off;
+        }
+        self.edge_pool = tight;
+    }
+
+    #[inline(always)]
+    pub fn child_at(&self, node_idx: usize, letter_idx: usize) -> usize {
+        if node_idx >= self.nodes.len() || letter_idx >= 26 {
+            return 0;
+        }
+        let node = self.nodes[node_idx];
+        let bit: u32 = 1u32 << (letter_idx as u32);
+        if (node.child_mask & bit) == 0 {
+            return 0;
+        }
+        let rank = (node.child_mask & (bit - 1)).count_ones() as usize;
+        let pos = (node.edge_offset as usize) + rank;
+        if pos >= self.edge_pool.len() {
+            return 0;
+        }
+        self.edge_pool[pos] as usize
+    }
+
+    pub fn insert_word(&mut self, raw_alpha: &str, display: &str, log_freq: f32, is_user_word: bool) {
+        let mut clean = String::with_capacity(raw_alpha.len(), self.alloc);
+        let rb = raw_alpha.as_bytes();
+        for i in 0..rb.len() {
+            let b = rb[i];
+            if b >= b'a' && b <= b'z' {
+                clean.push(b as char);
+            } else if b >= b'A' && b <= b'Z' {
+                clean.push((b + 32) as char);
+            }
+        }
+        if clean.is_empty() {
+            return;
+        }
+
+        if let Some(existing_id) = self.exact_word_id(clean.as_str()) {
+            let e = &mut self.words[existing_id as usize];
+            if is_user_word || log_freq > e.log_freq || e.removed {
+                e.display = String::from(display, self.alloc);
+                if log_freq > e.log_freq || e.removed {
+                    e.log_freq = log_freq;
+                }
+                e.is_user_word = e.is_user_word || is_user_word;
+                e.removed = false;
+            }
+            return;
+        }
+
+        let bytes = clean.as_bytes();
+        let mut collapsed_len: u8 = 1;
+        let mut has_double = false;
+        let mut i: usize = 1;
+        while i < bytes.len() {
+            if bytes[i] != bytes[i - 1] {
+                collapsed_len = collapsed_len.saturating_add(1);
+            } else {
+                has_double = true;
+            }
+            i += 1;
+        }
+
+        let word_id = self.words.len() as u32;
+        let first_b = bytes[0];
+        let last_b = bytes[bytes.len() - 1];
+        let n_bytes = bytes.len();
+
+        self.words.push(WordEntry {
+            canonical: clean.clone(),
+            display: String::from(display, self.alloc),
+            log_freq,
+            is_user_word,
+            removed: false,
+            collapsed_len,
+            has_double_letter: has_double,
+        });
+
+        if n_bytes >= 2 {
+            let b_idx = ((first_b - b'a') as usize) * 26 + ((last_b - b'a') as usize);
+            self.swipe_buckets[b_idx].push(word_id);
+        }
+
+        let mut curr: usize = 0;
+        if log_freq > self.nodes[curr].max_subtree_score {
+            self.nodes[curr].max_subtree_score = log_freq;
+            self.nodes[curr].best_completion_id = word_id;
+        }
+
+        let cb = clean.as_bytes();
+        for idx_b in 0..cb.len() {
+            let letter_idx = (cb[idx_b] - b'a') as usize;
+            let existing_child = self.child_at(curr, letter_idx);
+            let next = if existing_child != 0 {
+                existing_child
+            } else {
+                let new_node_idx = self.nodes.len();
+                self.nodes.push(TrieNode::empty());
+
+                let old_mask = self.nodes[curr].child_mask;
+                let bit: u32 = 1u32 << (letter_idx as u32);
+                let old_count = old_mask.count_ones() as usize;
+                let insert_rank = (old_mask & (bit - 1)).count_ones() as usize;
+                let old_off = self.nodes[curr].edge_offset as usize;
+                let new_off = self.edge_pool.len();
+
+                for r in 0..insert_rank {
+                    let v = self.edge_pool[old_off + r];
+                    self.edge_pool.push(v);
+                }
+                self.edge_pool.push(new_node_idx as u32);
+                let mut r = insert_rank;
+                while r < old_count {
+                    let v = self.edge_pool[old_off + r];
+                    self.edge_pool.push(v);
+                    r += 1;
+                }
+                self.nodes[curr].child_mask = old_mask | bit;
+                self.nodes[curr].edge_offset = new_off as u32;
+                new_node_idx
+            };
+
+            curr = next;
+            if log_freq > self.nodes[curr].max_subtree_score {
+                self.nodes[curr].max_subtree_score = log_freq;
+                self.nodes[curr].best_completion_id = word_id;
+            }
+        }
+        self.nodes[curr].word_id = word_id;
+    }
+
+    pub fn remove_word(&mut self, raw_alpha: &str) {
+        let mut clean = String::with_capacity(raw_alpha.len(), self.alloc);
+        let rb = raw_alpha.as_bytes();
+        for i in 0..rb.len() {
+            let b = rb[i];
+            if b >= b'a' && b <= b'z' {
+                clean.push(b as char);
+            } else if b >= b'A' && b <= b'Z' {
+                clean.push((b + 32) as char);
+            }
+        }
+        if clean.is_empty() {
+            return;
+        }
+        let Some(node_idx) = self.walk_prefix(clean.as_str()) else { return; };
+        let wid = self.nodes[node_idx].word_id;
+        if wid == NO_WORD {
+            return;
+        }
+        self.nodes[node_idx].word_id = NO_WORD;
+        if (wid as usize) < self.words.len() {
+            self.words[wid as usize].log_freq = NEG_INF;
+            self.words[wid as usize].is_user_word = false;
+            self.words[wid as usize].removed = true;
+        }
+        let cb = clean.as_bytes();
+        if cb.len() >= 2 {
+            let b_idx = ((cb[0] - b'a') as usize) * 26 + ((cb[cb.len() - 1] - b'a') as usize);
+            let bucket = &mut self.swipe_buckets[b_idx];
+            let mut k: usize = 0;
+            while k < bucket.len() {
+                if bucket[k] == wid {
+                    let _ = bucket.remove(k);
+                } else {
+                    k += 1;
+                }
+            }
+        }
+        let mut curr: usize = 0;
+        if self.nodes[curr].best_completion_id == wid {
+            self.nodes[curr].best_completion_id = NO_WORD;
+        }
+        for i in 0..cb.len() {
+            let next = self.child_at(curr, (cb[i] - b'a') as usize);
+            if next == 0 {
+                break;
+            }
+            curr = next;
+            if self.nodes[curr].best_completion_id == wid {
+                self.nodes[curr].best_completion_id = NO_WORD;
+            }
+        }
+    }
+
+    pub fn lookup_emoji_shortcode(&self, inner: &str) -> Option<&static str> {
+        for i in 0..dict_data::EMOJI_SHORTCODES.len() {
+            let pair = dict_data::EMOJI_SHORTCODES[i];
+            if pair.0.eq_ignore_ascii_case(inner) {
+                return Some(pair.1);
+            }
+        }
+        None
+    }
+
+    pub fn lookup_word_emoji_hint(&self, word_lower: &str) -> Option<&static str> {
+        for i in 0..dict_data::WORD_EMOJI_HINTS.len() {
+            let pair = dict_data::WORD_EMOJI_HINTS[i];
+            if pair.0 == word_lower {
+                return Some(pair.1);
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub fn exact_word_id(&self, lower_ascii: &str) -> Option<u32> {
+        let Some(node) = self.walk_prefix(lower_ascii) else { return None; };
+        let wid = self.nodes[node].word_id;
+        if wid == NO_WORD { None } else { Some(wid) }
+    }
+
+    #[inline(always)]
+    pub fn walk_prefix(&self, lower_ascii: &str) -> Option<usize> {
+        let mut curr: usize = 0;
+        let bytes = lower_ascii.as_bytes();
+        for i in 0..bytes.len() {
+            let b = bytes[i];
+            if b < b'a' || b > b'z' {
+                return None;
+            }
+            let next = self.child_at(curr, (b - b'a') as usize);
+            if next == 0 {
+                return None;
+            }
+            curr = next;
+        }
+        Some(curr)
+    }
+
+    pub fn bigram_boost(&self, prev_lower: Option<&str>, candidate_lower: &str) -> f32 {
+        let Some(prev) = prev_lower else { return 0.0; };
+        for i in 0..dict_data::BIGRAMS.len() {
+            let bg = dict_data::BIGRAMS[i];
+            if bg.0 == prev && bg.1 == candidate_lower {
+                return bg.2;
+            }
+        }
+        0.0
+    }
+
+    pub fn predict_next_words(
+        &self,
+        prev2_lower: Option<&str>,
+        prev1_lower: Option<&str>,
+        personal_lm: &PersonalLM,
+        sentence_start: bool,
+        alloc: Alloc,
+    ) -> Vec<String> {
+        let mut out: Vec<String> = Vec::with_capacity(3, alloc);
+        if sentence_start || prev1_lower.is_none() {
+            out.push(String::from("I", alloc));
+            out.push(String::from("the", alloc));
+            out.push(String::from("hey", alloc));
+            return out;
+        }
+        let p1 = prev1_lower.unwrap();
+        let mut scored: Vec<(String, f32)> = Vec::with_capacity(12, alloc);
+
+        personal_lm.top_next_for(p1, &mut scored);
+
+        if let Some(p2) = prev2_lower {
+            for i in 0..dict_data::TRIGRAMS.len() {
+                let tri = dict_data::TRIGRAMS[i];
+                if tri.0 == p2 && tri.1 == p1 {
+                    scored.push((String::from(tri.2, alloc), 3.6));
+                }
+            }
+        }
+
+        for i in 0..dict_data::BIGRAMS.len() {
+            let bg = dict_data::BIGRAMS[i];
+            if bg.0 == p1 {
+                let disp = match default_display(bg.1) {
+                    Some(d) => d,
+                    None => bg.1,
+                };
+                scored.push((String::from(disp, alloc), bg.2));
+            }
+        }
+
+        // Insertion sort descending by score (small slice, zero allocations)
+        let mut i: usize = 1;
+        while i < scored.len() {
+            let mut j = i;
+            while j > 0 && scored[j].1 > scored[j - 1].1 {
+                scored.swap(j, j - 1);
+                j -= 1;
+            }
+            i += 1;
+        }
+
+        for idx in 0..scored.len() {
+            let w = scored[idx].0.as_str();
+            let mut dup = false;
+            for k in 0..out.len() {
+                if out[k].as_str().eq_ignore_ascii_case(w) {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                out.push(scored[idx].0.clone());
+                if out.len() >= 3 {
+                    break;
+                }
+            }
+        }
+
+        let fallbacks: [&str; 3] = ["the", "to", "and"];
+        for f_idx in 0..3 {
+            if out.len() >= 3 {
+                break;
+            }
+            let fb = fallbacks[f_idx];
+            let mut dup = false;
+            for k in 0..out.len() {
+                if out[k].as_str().eq_ignore_ascii_case(fb) {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                out.push(String::from(fb, alloc));
+            }
+        }
+        out
+    }
+}

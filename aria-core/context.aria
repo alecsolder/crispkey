@@ -1,0 +1,59 @@
+// Smart Context Guard for @handles, #hashtags, URLs, emails, snake_case, and camelCase tokens.
+// Prevents unwanted autocorrect mid-handle/URL/identifier.
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum TypingContextMode {
+    NormalProse,
+    StructuredLiteral,
+}
+
+pub fn classify_context(context_tail: &str, active_raw: &str) -> TypingContextMode {
+    // Explicit `::query` or `:shortcode:` emoji search always runs through the decoder.
+    if active_raw.starts_with(":") {
+        return TypingContextMode::NormalProse;
+    }
+
+    // Find the contiguous non-whitespace token ending at the cursor.
+    let mut tok_start: usize = 0;
+    let bytes = context_tail.as_bytes();
+    let mut i: usize = bytes.len();
+    while i > 0 {
+        let b = bytes[i - 1];
+        if b == b' ' || b == b'\n' || b == b'\r' || b == b'\t' {
+            tok_start = i;
+            break;
+        }
+        i -= 1;
+    }
+    let tok: &str = if context_tail.is_empty() {
+        active_raw
+    } else {
+        &context_tail[tok_start..bytes.len()]
+    };
+
+    if tok.starts_with("@")
+        || tok.starts_with("#")
+        || tok.starts_with("/")
+        || tok.contains("://")
+        || tok.contains("www.")
+        || tok.contains("_")
+        || (tok.len() > 1 && tok.contains("."))
+        || (tok.len() > 1 && tok.contains("@"))
+    {
+        return TypingContextMode::StructuredLiteral;
+    }
+
+    // Detect camelCase / PascalCase identifiers (e.g. `UIInputView`, `useState`).
+    if active_raw.len() >= 3 {
+        let ab = active_raw.as_bytes();
+        let mut j: usize = 1;
+        while j < ab.len() {
+            if ab[j] >= b'A' && ab[j] <= b'Z' {
+                return TypingContextMode::StructuredLiteral;
+            }
+            j += 1;
+        }
+    }
+
+    TypingContextMode::NormalProse
+}

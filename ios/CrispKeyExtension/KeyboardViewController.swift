@@ -8,53 +8,10 @@ enum CrispTheme: String {
     case cyber = "cyber"
 }
 
-/// Pure UIKit + CoreAnimation 120Hz Keyboard Controller v2.0.
-/// Features:
-/// - Zero-conflict Dual-Gate Multi-Thumb Tap + 120Hz CAShapeLayer Glowing Swipe Ribbon
-/// - 10,300+ word Rust Arena Trie + DTW Swipe Decoder (<3 MB RAM)
-/// - Accelerated Hold-to-Backspace (char -> fast char -> whole-word scrub)
-/// - 4 Themes (OLED True Black, Native Dark, Frost Light, Cyber Amber) & One-Handed Pro Max Docking
+/// Pure UIKit + CoreAnimation 120Hz Keyboard Controller (Aria Core).
 /// Enables official iOS system keyboard click audio without requiring Open Access.
 final class ClickableInputView: UIInputView, UIInputViewAudioFeedback {
     var enableInputClicksWhenVisible: Bool { true }
-}
-
-/// Passive full-surface touch spy that observes EVERY raw UITouch anywhere on the keyboard
-/// without delaying or cancelling any touch delivery.
-final class RawTouchSpyGestureRecognizer: UIGestureRecognizer {
-    var onRawTouchBegan: ((CGPoint) -> Void)?
-    var onRawTouchEnded: ((CGPoint, Bool) -> Void)?
-
-    override init(target: Any?, action: Selector?) {
-        super.init(target: target, action: action)
-        cancelsTouchesInView = false
-        delaysTouchesBegan = false
-        delaysTouchesEnded = false
-    }
-
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard let v = view else { return }
-        for t in touches {
-            onRawTouchBegan?(t.location(in: v))
-        }
-    }
-
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard let v = view else { return }
-        for t in touches {
-            onRawTouchEnded?(t.location(in: v), false)
-        }
-    }
-
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard let v = view else { return }
-        for t in touches {
-            onRawTouchEnded?(t.location(in: v), true)
-        }
-    }
-
-    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
-    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
 }
 
 final class KeyboardViewController: UIInputViewController {
@@ -75,14 +32,6 @@ final class KeyboardViewController: UIInputViewController {
     private var diagRescuedCancels = 0
     private var diagDrops = 0
     private var lastEngineActiveWord: String = ""
-    private let toolsToggleButton = UIButton(type: .system)
-    private let quickToolsBar = UIStackView()
-    private let paletteToggleButton = UIButton(type: .system)
-    private let paletteDrawer = UIView()
-    private let paletteGridScroll = UIScrollView()
-    private let paletteGridStack = UIStackView()
-    private var emojiCategoryButtons: [UIButton] = []
-    private var activeEmojiCategoryIndex = 0
     private let keyCanvas = MultiThumbCanvasView()
     private var heightConstraint: NSLayoutConstraint?
 
@@ -93,7 +42,6 @@ final class KeyboardViewController: UIInputViewController {
     private var lastHapticUptime: TimeInterval = 0
     private var hapticsEnabled = true
     private var clickSoundEnabled = true
-    private var showNumberRowPref = true
     private var swipeEnabled = true
     private var activeTheme: CrispTheme = .auto
     private var lastSelfMutationUptime: TimeInterval = 0
@@ -101,12 +49,10 @@ final class KeyboardViewController: UIInputViewController {
     // Explicit Dictionary Management (long-press learn + Tinder-swipe review deck)
     private var userLearnedWords: [String] = []
     private var blockedWords: Set<String> = []
-    private var neverAskWords: Set<String> = []
     private var pendingLearnWord: String?
     private let learnPromptBar = UIView()
     private let learnPromptLabel = UILabel()
     private let dictReviewDrawer = UIView()
-    private let dictScopeButton = UIButton(type: .system)
     private let dictCountLabel = UILabel()
     private let dictCardView = UIView()
     private let dictCardWordLabel = UILabel()
@@ -115,8 +61,6 @@ final class KeyboardViewController: UIInputViewController {
     private let dictEmptyLabel = UILabel()
     private var dictDeckWords: [String] = []
     private var dictDeckIndex: Int = 0
-    private var dictShowAllMode: Bool = false
-    private var dictFetchOffset: Int = 0
     private var dictPrefsLoaded: Bool = false
     private let dictModeSeg = UISegmentedControl(items: ["My Words", "Lab"])
     private let labPanelView = UIStackView()
@@ -146,8 +90,8 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        engine = CrispEngineBridge(showNumberRow: false)
-        setupHierarchy(showNumberRow: false)
+        engine = CrispEngineBridge()
+        setupHierarchy()
         if #available(iOS 17.0, *) {
             registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
                 self.updateThemeAppearance()
@@ -252,7 +196,6 @@ final class KeyboardViewController: UIInputViewController {
         let ud = UserDefaults.standard
         userLearnedWords = ud.stringArray(forKey: "crisp_userLearnedWords") ?? []
         blockedWords = Set(ud.stringArray(forKey: "crisp_blockedWords") ?? [])
-        neverAskWords = Set(ud.stringArray(forKey: "crisp_neverAskWords") ?? [])
         featEllipticalEnabled = ud.object(forKey: "crisp_feat_elliptical") as? Bool ?? true
         featDynamicTargetsEnabled = ud.object(forKey: "crisp_feat_dynamic_targets") as? Bool ?? true
         featRetroBeamEnabled = ud.object(forKey: "crisp_feat_retroactive_beam") as? Bool ?? true
@@ -279,7 +222,6 @@ final class KeyboardViewController: UIInputViewController {
         let ud = UserDefaults.standard
         ud.set(userLearnedWords, forKey: "crisp_userLearnedWords")
         ud.set(Array(blockedWords), forKey: "crisp_blockedWords")
-        ud.set(Array(neverAskWords), forKey: "crisp_neverAskWords")
     }
 
     // MARK: - Privacy-Safe Key & Word Miss Telemetry
@@ -410,16 +352,12 @@ final class KeyboardViewController: UIInputViewController {
         let isLandscape = traitCollection.verticalSizeClass == .compact
         let target: CGFloat
         if isPad {
-            target = showNumberRowPref ? 340 : 296
+            target = 296
         } else if isLandscape {
-            target = showNumberRowPref ? 202 : 174
+            target = 174
         } else {
-            // Exact iOS 27 portrait keyboard height:
-            // Pro Max (width >= 420pt): 256pt -> glass top 609pt, 4x45pt keys (661..874pt)
-            // Standard Pro (width < 420pt): 248pt -> 4x43pt keys
             let isProMax = UIScreen.main.bounds.width >= 420
-            let base: CGFloat = isProMax ? 258 : 250
-            target = showNumberRowPref ? (base + 44) : base
+            target = isProMax ? 258 : 250
         }
         heightConstraint?.constant = target
     }
@@ -439,47 +377,34 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func syncUserPreferences() {
-        let prefs = UserDefaults(suiteName: Self.appGroupID)
-        let showNumberRow = prefs?.object(forKey: "showNumberRow") as? Bool ?? false
-        let autocorrect = prefs?.object(forKey: "autocorrect") as? Bool ?? true
-        let swipe = prefs?.object(forKey: "swipeEnabled") as? Bool ?? true
-        let oneHanded = prefs?.integer(forKey: "oneHandedMode") ?? 0
-        let themeRaw = prefs?.string(forKey: "theme") ?? "auto"
+        let prefs = UserDefaults(suiteName: Self.appGroupID) ?? UserDefaults.standard
+        let autocorrect = prefs.object(forKey: "autocorrect") as? Bool ?? true
+        let swipe = prefs.object(forKey: "swipeEnabled") as? Bool ?? true
+        let themeRaw = prefs.string(forKey: "theme") ?? "auto"
 
-        self.showNumberRowPref = showNumberRow
-        self.hapticsEnabled = prefs?.object(forKey: "haptics") as? Bool ?? true
-        self.clickSoundEnabled = prefs?.object(forKey: "clickSound") as? Bool ?? true
+        self.hapticsEnabled = prefs.object(forKey: "haptics") as? Bool ?? true
+        self.clickSoundEnabled = prefs.object(forKey: "clickSound") as? Bool ?? true
         self.swipeEnabled = swipe
         self.activeTheme = CrispTheme(rawValue: themeRaw) ?? .auto
 
-        engine.setNumberRow(showNumberRow)
         engine.setAutocorrect(autocorrect)
         engine.setSwipeEnabled(swipe)
-        engine.setOneHanded(oneHanded)
         keyCanvas.swipeEnabled = swipe
         updateAdaptiveHeight()
 
-        if let savedLM = prefs?.string(forKey: "personalLM_TSV") {
+        if let savedLM = prefs.string(forKey: "personalLM_TSV") {
             engine.importPersonalLM(savedLM)
         }
-        if let savedCal = prefs?.string(forKey: "calibration_TSV") {
+        if let savedCal = prefs.string(forKey: "calibration_TSV") {
             engine.importCalibrationTSV(savedCal)
-        }
-
-        if let customWords = prefs?.stringArray(forKey: "learnedWords") {
-            for w in customWords { engine.learnWord(w) }
-        }
-        if let snippets = prefs?.dictionary(forKey: "customSnippets") as? [String: String] {
-            for (trig, exp) in snippets { engine.addSnippet(trigger: trig, expansion: exp) }
         }
     }
 
-    private func setupHierarchy(showNumberRow: Bool) {
+    private func setupHierarchy() {
         view.clipsToBounds = false
         view.isMultipleTouchEnabled = true
         let isProMax = UIScreen.main.bounds.width >= 420
-        let baseH: CGFloat = isProMax ? 258 : 250
-        let totalHeight: CGFloat = showNumberRow ? (baseH + 44) : baseH
+        let totalHeight: CGFloat = isProMax ? 258 : 250
         let hc = view.heightAnchor.constraint(equalToConstant: totalHeight)
         hc.priority = UILayoutPriority(999)
         hc.isActive = true
@@ -545,7 +470,6 @@ final class KeyboardViewController: UIInputViewController {
         diagLabel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(diagLabel)
 
-        setupQuickToolsBar()
         setupLearnPromptBar()
 
         keyCanvas.translatesAutoresizingMaskIntoConstraints = false
@@ -553,7 +477,6 @@ final class KeyboardViewController: UIInputViewController {
         keyCanvas.showTapDots = diagnosticsEnabled
         view.addSubview(keyCanvas)
 
-        setupPaletteDrawer()
         setupDictReviewDrawer()
 
         NSLayoutConstraint.activate([
@@ -578,11 +501,6 @@ final class KeyboardViewController: UIInputViewController {
             keyCanvas.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             keyCanvas.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             keyCanvas.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: 0),
-
-            paletteDrawer.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: 2),
-            paletteDrawer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            paletteDrawer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            paletteDrawer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: 0),
 
             dictReviewDrawer.topAnchor.constraint(equalTo: candidateBar.bottomAnchor, constant: 0),
             dictReviewDrawer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -692,8 +610,6 @@ final class KeyboardViewController: UIInputViewController {
         let trimmed = rawTitle.trimmingCharacters(in: CharacterSet(charactersIn: "“”\"' "))
         let word = trimmed.isEmpty ? lastEngineActiveWord.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
         guard !word.isEmpty else { return }
-        let low = word.lowercased()
-        guard !neverAskWords.contains(low) else { return }
         if userLearnedWords.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame }) {
             return
         }
@@ -741,14 +657,6 @@ final class KeyboardViewController: UIInputViewController {
         if !userLearnedWords.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame }) {
             userLearnedWords.insert(word, at: 0)
         }
-        saveDictionaryPrefs()
-        hideLearnPromptBar()
-    }
-
-    private func neverAskPendingWord() {
-        guard let word = pendingLearnWord else { return }
-        fireSelectionHaptic()
-        neverAskWords.insert(word.lowercased())
         saveDictionaryPrefs()
         hideLearnPromptBar()
     }
@@ -1007,7 +915,6 @@ final class KeyboardViewController: UIInputViewController {
 
     private func openDictReviewDrawer() {
         hideLearnPromptBar()
-        paletteDrawer.isHidden = true
         keyCanvas.isHidden = true
         dictReviewDrawer.isHidden = false
         reloadDictDeck()
@@ -1027,7 +934,7 @@ final class KeyboardViewController: UIInputViewController {
 
         for w in userLearnedWords {
             let low = w.lowercased()
-            if !neverAskWords.contains(low) && !blockedWords.contains(low) && seen.insert(low).inserted {
+            if !blockedWords.contains(low) && seen.insert(low).inserted {
                 dictDeckWords.append(w)
             }
         }
@@ -1036,9 +943,6 @@ final class KeyboardViewController: UIInputViewController {
 
     private func renderCurrentDictCard() {
         let isLight = resolvedTheme() == .light
-        dictScopeButton.setTitle("My Words", for: .normal)
-        dictScopeButton.backgroundColor = .clear
-        dictScopeButton.setTitleColor(isLight ? .black : .white, for: .normal)
         dictCountLabel.textColor = isLight ? UIColor(white: 0.0, alpha: 0.55) : UIColor(white: 1.0, alpha: 0.6)
         dictCardView.backgroundColor = isLight ? .white : UIColor(white: 0.22, alpha: 1.0)
         dictCardWordLabel.textColor = isLight ? .black : .white
@@ -1115,8 +1019,6 @@ final class KeyboardViewController: UIInputViewController {
             saveDictionaryPrefs()
         case .neverAsk:
             fireSelectionHaptic()
-            neverAskWords.insert(low)
-            saveDictionaryPrefs()
         case .keep:
             fireTapHaptic(intensity: 0.65)
         }
@@ -1138,262 +1040,6 @@ final class KeyboardViewController: UIInputViewController {
             self.dictDeckIndex += 1
             self.renderCurrentDictCard()
         })
-    }
-
-    private func setupQuickToolsBar() {
-        quickToolsBar.isHidden = true
-        quickToolsBar.axis = .horizontal
-        quickToolsBar.distribution = .fillEqually
-        quickToolsBar.spacing = 4
-        quickToolsBar.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(quickToolsBar)
-
-        let actions: [(String, () -> CrispActionPayload?)] = [
-            ("↶", { [weak self] in self?.engine.undo() }),
-            ("↷", { [weak self] in self?.engine.redo() }),
-            ("\"…\"", { [weak self] in self?.engine.wrapPair(open: "\"", close: "\"") }),
-            ("(…)", { [weak self] in self?.engine.wrapPair(open: "(", close: ")") }),
-            ("`…`", { [weak self] in self?.engine.wrapPair(open: "`", close: "`") }),
-            ("✕", { [weak self] in self?.quickToolsBar.isHidden = true; return nil }),
-        ]
-        for (title, handler) in actions {
-            let b = UIButton(type: .system)
-            b.setTitle(title, for: .normal)
-            b.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-            b.titleLabel?.adjustsFontSizeToFitWidth = true
-            b.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            b.addAction(UIAction { [weak self] _ in
-                if let payload = handler() {
-                    self?.applyAction(payload)
-                }
-            }, for: .touchUpInside)
-            quickToolsBar.addArrangedSubview(b)
-        }
-        NSLayoutConstraint.activate([
-            quickToolsBar.topAnchor.constraint(equalTo: view.topAnchor, constant: 4),
-            quickToolsBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 6),
-            quickToolsBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
-            quickToolsBar.heightAnchor.constraint(equalToConstant: 34),
-        ])
-    }
-
-    @objc private func toggleQuickTools() {
-        quickToolsBar.backgroundColor = view.backgroundColor
-        quickToolsBar.isHidden.toggle()
-    }
-
-    private static let emojiCategories: [(icon: String, emojis: [String])] = [
-        ("face.smiling", [
-            "😀","😃","😄","😁","😆","😅","🤣","😂","🙂","🙃","😉","😊","😇","🥰","😍","🤩",
-            "😘","😗","😚","😙","🥲","😋","😛","😜","🤪","😝","🤑","🤗","🤭","🤫","🤔","🫡",
-            "🤐","🤨","😐","😑","😶","😏","😒","🙄","😬","😮‍💨","🤥","😌","😔","😪","🤤","😴",
-            "😷","🤒","🤕","🤢","🤮","🤧","🥵","🥶","🥴","😵","🤯","🤠","🥳","🥸","😎","🤓",
-            "🧐","😕","🫤","😟","🙁","😮","😯","😲","😳","🥺","🥹","😦","😧","😨","😰","😥",
-            "😢","😭","😱","😖","😣","😞","😓","😩","😫","🥱","😤","😡","😠","🤬","😈","💀",
-            "💩","🤡","👻","👽","🤖","🙈","🙉","🙊"
-        ]),
-        ("hand.wave", [
-            "👋","🤚","🖐️","✋","🖖","👌","🤌","🤏","✌️","🤞","🫰","🤟","🤘","🤙","👈","👉",
-            "👆","👇","☝️","👍","👎","✊","👊","🤛","🤜","👏","🙌","🫶","👐","🤲","🤝","🙏",
-            "✍️","💅","💪","🦵","🦶","👀","🧠","🫀","👤","👥","🫂","🗣️","👶","👧","👦","👩",
-            "👨","🧑","👱","🧔","👵","👴","💃","🕺","🏃","🚶","🧘","🤷","🤦","🙋","🙆","🙅"
-        ]),
-        ("pawprint", [
-            "🐶","🐱","🐭","🐹","🐰","🦊","🐻","🐼","🐻‍❄️","🐨","🐯","🦁","🐮","🐷","🐸","🐵",
-            "🐔","🐧","🐦","🐤","🦆","🦅","🦉","🦇","🐺","🐗","🐴","🦄","🐝","🦋","🐌","🐞",
-            "🐢","🐍","🦎","🦖","🦕","🐙","🦑","🦐","🦞","🦀","🐠","🐟","🐬","🐳","🐋","🦈",
-            "🌸","💐","🌹","🌺","🌻","🌼","🌷","🌱","🪴","🌲","🌳","🌴","🌵","🍀","🍁","🍂",
-            "🍃","☀️","🌤️","⛅","🌧️","⛈️","🌩️","❄️","🔥","💧","🌊","🌈","⭐","🌟","✨","🌙"
-        ]),
-        ("fork.knife", [
-            "🍏","🍎","🍐","🍊","🍋","🍌","🍉","🍇","🍓","🫐","🍈","🍒","🍑","🥭","🍍","🥥",
-            "🥝","🍅","🥑","🥦","🥬","🥒","🌶️","🫑","🌽","🥕","🧄","🧅","🥔","🍠","🥐","🥯",
-            "🍞","🥖","🥨","🧀","🥚","🍳","🧈","🥞","🧇","🥓","🥩","🍗","🍖","🌭","🍔","🍟",
-            "🍕","🫓","🥪","🌮","🌯","🥗","🍝","🍜","🍲","🍛","🍣","🍱","🥟","🍤","🍙","🍚",
-            "🍦","🍧","🍨","🍩","🍪","🎂","🍰","🧁","🥧","🍫","🍬","🍭","☕","🍵","🧋","🥤",
-            "🍺","🍻","🥂","🍷","🥃","🍸","🍹","🍾"
-        ]),
-        ("sportscourt", [
-            "⚽","🏀","🏈","⚾","🥎","🎾","🏐","🏉","🥏","🎱","🏓","🏸","🏒","🥍","🏏","⛳",
-            "🏹","🎣","🤿","🥊","🥋","🎽","🛹","🛼","🛷","⛸️","🎿","⛷️","🏂","🏋️","🤸","⛹️",
-            "🏊","🚴","🏆","🥇","🥈","🥉","🏅","🎖️","🎫","🎟️","🎭","🎨","🎬","🎤","🎧","🎼",
-            "🎹","🥁","🎷","🎺","🎸","🎻","🎲","♟️","🎯","🎳","🎮","🕹️","🎰","🧩"
-        ]),
-        ("car", [
-            "🚗","🚕","🚙","🚌","🚎","🏎️","🚓","🚑","🚒","🚐","🛻","🚚","🚛","🚜","🏍️","🛵",
-            "🚲","🛴","🚨","🚦","🛑","🚧","⚓","⛵","🚤","🛳️","⛴️","🛥️","✈️","🛫","🛬","🚁",
-            "🚀","🛸","🚂","🚆","🚇","🚊","🚉","🏠","🏡","🏢","🏥","🏦","🏨","🏪","🏫","🏰",
-            "🗽","🗼","🌉","🌃","🌆","🌇","🌄","🌅","🏜️","🏝️","🏞️","🏟️","🗺️","🧭","🌍","🌎"
-        ]),
-        ("lightbulb", [
-            "⌚","📱","💻","⌨️","🖥️","🖨️","🖱️","💾","💿","📷","📸","📹","🎥","📞","☎️","📺",
-            "📻","🎙️","⏰","⏱️","⏳","🔋","🔌","💡","🔦","🕯️","💸","💵","💳","💎","⚖️","🔧",
-            "🔨","🛠️","⛏️","🔩","⚙️","🧲","🔫","💣","🧨","🔪","🛡️","💊","🩹","🩺","🧬","🔬",
-            "🔭","📡","🎁","🎈","🎉","🎊","🎀","🪅","🛍️","✉️","📩","📨","📦","📫","📝","✏️",
-            "🖊️","📌","📍","📎","✂️","📁","📂","📅","📆","📊","📈","📉","📋","📖","📚","🔑",
-            "🗝️","🔒","🔓","🔔","🔕","📢","📣"
-        ]),
-        ("heart", [
-            "❤️","🧡","💛","💚","💙","💜","🖤","🤍","🤎","💔","❤️‍🔥","❤️‍🩹","💕","💞","💓","💗",
-            "💖","💘","💝","💟","☮️","✝️","☪️","🕉️","☸️","✡️","🔯","☯️","☦️","🛐","⛎","♈",
-            "💯","💢","💥","💫","💦","💨","🕳️","💬","💭","💤","✅","☑️","✔️","❌","❎","➕",
-            "➖","➗","✖️","♾️","💲","™️","©️","®️","❗","❓","‼️","⁉️","🔴","🟠","🟡","🟢",
-            "🔵","🟣","⚫","⚪","🟤","🔺","🔻","🔸","🔹","🔶","🔷","▪️","▫️","◼️","◻️","🎵",
-            "🎶","🏳️","🏴","🏁","🚩","🇺🇸"
-        ]),
-    ]
-
-    private func setupPaletteDrawer() {
-        paletteDrawer.isHidden = true
-        paletteDrawer.backgroundColor = .clear
-        paletteDrawer.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(paletteDrawer)
-
-        paletteGridScroll.showsHorizontalScrollIndicator = false
-        paletteGridScroll.showsVerticalScrollIndicator = true
-        paletteGridScroll.translatesAutoresizingMaskIntoConstraints = false
-        paletteDrawer.addSubview(paletteGridScroll)
-
-        paletteGridStack.axis = .vertical
-        paletteGridStack.spacing = 4
-        paletteGridStack.translatesAutoresizingMaskIntoConstraints = false
-        paletteGridScroll.addSubview(paletteGridStack)
-
-        let bottomBar = UIStackView()
-        bottomBar.axis = .horizontal
-        bottomBar.distribution = .fill
-        bottomBar.alignment = .center
-        bottomBar.spacing = 4
-        bottomBar.translatesAutoresizingMaskIntoConstraints = false
-        paletteDrawer.addSubview(bottomBar)
-
-        let abcBtn = UIButton(type: .system)
-        abcBtn.setTitle("ABC", for: .normal)
-        abcBtn.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
-        abcBtn.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        abcBtn.addAction(UIAction { [weak self] _ in
-            self?.closePaletteDrawer()
-        }, for: .touchUpInside)
-        bottomBar.addArrangedSubview(abcBtn)
-
-        let catStack = UIStackView()
-        catStack.axis = .horizontal
-        catStack.distribution = .fillEqually
-        catStack.spacing = 0
-        let symCfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .regular)
-        emojiCategoryButtons.removeAll()
-        for (idx, cat) in Self.emojiCategories.enumerated() {
-            let b = UIButton(type: .system)
-            b.setImage(UIImage(systemName: cat.icon, withConfiguration: symCfg), for: .normal)
-            b.tag = idx
-            b.addTarget(self, action: #selector(onEmojiCategoryTapped(_:)), for: .touchUpInside)
-            emojiCategoryButtons.append(b)
-            catStack.addArrangedSubview(b)
-        }
-        bottomBar.addArrangedSubview(catStack)
-
-        let delBtn = UIButton(type: .system)
-        delBtn.setImage(UIImage(systemName: "delete.left", withConfiguration: symCfg), for: .normal)
-        delBtn.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        delBtn.addAction(UIAction { [weak self] _ in
-            guard let self = self else { return }
-            if self.hapticsEnabled {
-                self.tapHaptic.impactOccurred()
-                self.tapHaptic.prepare()
-            }
-            self.lastSelfMutationUptime = ProcessInfo.processInfo.systemUptime
-            self.textDocumentProxy.deleteBackward()
-        }, for: .touchUpInside)
-        bottomBar.addArrangedSubview(delBtn)
-
-        NSLayoutConstraint.activate([
-            paletteGridScroll.topAnchor.constraint(equalTo: paletteDrawer.topAnchor, constant: 2),
-            paletteGridScroll.leadingAnchor.constraint(equalTo: paletteDrawer.leadingAnchor, constant: 6),
-            paletteGridScroll.trailingAnchor.constraint(equalTo: paletteDrawer.trailingAnchor, constant: -6),
-            paletteGridScroll.bottomAnchor.constraint(equalTo: bottomBar.topAnchor, constant: -4),
-
-            paletteGridStack.topAnchor.constraint(equalTo: paletteGridScroll.contentLayoutGuide.topAnchor),
-            paletteGridStack.leadingAnchor.constraint(equalTo: paletteGridScroll.frameLayoutGuide.leadingAnchor),
-            paletteGridStack.trailingAnchor.constraint(equalTo: paletteGridScroll.frameLayoutGuide.trailingAnchor),
-            paletteGridStack.bottomAnchor.constraint(equalTo: paletteGridScroll.contentLayoutGuide.bottomAnchor),
-
-            bottomBar.leadingAnchor.constraint(equalTo: paletteDrawer.leadingAnchor, constant: 6),
-            bottomBar.trailingAnchor.constraint(equalTo: paletteDrawer.trailingAnchor, constant: -6),
-            bottomBar.bottomAnchor.constraint(equalTo: paletteDrawer.bottomAnchor, constant: -2),
-            bottomBar.heightAnchor.constraint(equalToConstant: 36),
-        ])
-    }
-
-    private func closePaletteDrawer() {
-        paletteDrawer.isHidden = true
-        keyCanvas.isHidden = false
-    }
-
-    @objc private func togglePaletteDrawer() {
-        let opening = paletteDrawer.isHidden
-        paletteDrawer.isHidden = !opening
-        keyCanvas.isHidden = opening
-        if opening {
-            reloadPaletteItems()
-        }
-    }
-
-    @objc private func onEmojiCategoryTapped(_ sender: UIButton) {
-        if hapticsEnabled {
-            selectionHaptic.selectionChanged()
-            selectionHaptic.prepare()
-        }
-        activeEmojiCategoryIndex = sender.tag
-        reloadPaletteItems()
-    }
-
-    private func reloadPaletteItems() {
-        let theme = resolvedTheme()
-        let activeTint: UIColor = (theme == .light) ? .black : .white
-        let mutedTint: UIColor = (theme == .light) ? UIColor(white: 0.0, alpha: 0.35) : UIColor(white: 1.0, alpha: 0.38)
-        paletteDrawer.tintColor = activeTint
-        for (idx, btn) in emojiCategoryButtons.enumerated() {
-            btn.tintColor = (idx == activeEmojiCategoryIndex) ? activeTint : mutedTint
-        }
-
-        paletteGridStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        paletteGridScroll.setContentOffset(.zero, animated: false)
-        let items = Self.emojiCategories[activeEmojiCategoryIndex].emojis
-        let cols = 8
-
-        var row = UIStackView()
-        row.axis = .horizontal
-        row.distribution = .fillEqually
-        row.spacing = 2
-        for (idx, emoji) in items.enumerated() {
-            if idx > 0 && idx % cols == 0 {
-                paletteGridStack.addArrangedSubview(row)
-                row = UIStackView()
-                row.axis = .horizontal
-                row.distribution = .fillEqually
-                row.spacing = 2
-            }
-            let btn = UIButton(type: .system)
-            btn.setTitle(emoji, for: .normal)
-            btn.titleLabel?.font = .systemFont(ofSize: 30)
-            btn.heightAnchor.constraint(equalToConstant: 40).isActive = true
-            btn.addAction(UIAction { [weak self] _ in
-                guard let self = self else { return }
-                if self.hapticsEnabled {
-                    self.tapHaptic.impactOccurred()
-                    self.tapHaptic.prepare()
-                }
-                self.lastSelfMutationUptime = ProcessInfo.processInfo.systemUptime
-                self.textDocumentProxy.insertText(emoji)
-            }, for: .touchUpInside)
-            row.addArrangedSubview(btn)
-        }
-        while row.arrangedSubviews.count > 0 && row.arrangedSubviews.count < cols {
-            row.addArrangedSubview(UIView())
-        }
-        if !row.arrangedSubviews.isEmpty {
-            paletteGridStack.addArrangedSubview(row)
-        }
     }
 
     private func resolvedTheme() -> CrispTheme {
@@ -1450,26 +1096,6 @@ final class KeyboardViewController: UIInputViewController {
         keyCanvas.showTapDots = diagnosticsEnabled
         diagLabel.isHidden = !diagnosticsEnabled
         updateThemeAppearance()
-    }
-
-    private func spawnRootDiagDot(at pt: CGPoint, color: UIColor) {
-        let dot = CALayer()
-        let r: CGFloat = 7
-        dot.frame = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
-        dot.cornerRadius = r
-        dot.zPosition = 200
-        dot.backgroundColor = color.withAlphaComponent(0.9).cgColor
-        view.layer.addSublayer(dot)
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 1.0
-        fade.toValue = 0.0
-        fade.duration = 1.4
-        fade.fillMode = .forwards
-        fade.isRemovedOnCompletion = false
-        dot.add(fade, forKey: "fade")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.45) {
-            dot.removeFromSuperlayer()
-        }
     }
 
     private func reloadLayoutFromRust() {
@@ -1798,17 +1424,6 @@ extension KeyboardViewController: MultiThumbCanvasDelegate {
         }
     }
 
-    func canvasDidExpandFullWidth() {
-        engine.setOneHanded(0)
-        UserDefaults(suiteName: Self.appGroupID)?.set(0, forKey: "oneHandedMode")
-        reloadLayoutFromRust()
-    }
-
-    func canvasDidTapEmojiButton() {
-        fireTapHaptic(intensity: 0.65)
-        togglePaletteDrawer()
-    }
-
     func canvasDidTapRetryButton() {
         fireSelectionHaptic()
         if let payload = engine.cycleLastWord() {
@@ -1885,8 +1500,6 @@ protocol MultiThumbCanvasDelegate: AnyObject {
     func canvasDidTrackpadSpacebar(deltaXNorm: CGFloat)
     func canvasDidScrubBackspace(totalDeltaXNorm: CGFloat)
     func canvasDidRepeatBackspace(wholeWord: Bool)
-    func canvasDidExpandFullWidth()
-    func canvasDidTapEmojiButton()
     func canvasDidTapRetryButton()
     func canvasDidTapFlagButton()
     func canvasDidLongPressFlagButton()
@@ -1928,8 +1541,6 @@ final class MultiThumbCanvasView: UIView {
     private var keyLayers: [CALayer] = []
     private let popupLayer = CATextLayer()
     private let swipeRibbonLayer = CAShapeLayer()
-    private var expandGutterRect: CGRect?
-    private var emojiKeyRect: CGRect?
     private var retryKeyRect: CGRect?
     private var activeTouches: [ObjectIdentifier: ActiveTouchState] = [:]
 
@@ -1987,8 +1598,6 @@ final class MultiThumbCanvasView: UIView {
 
         keyLayers.forEach { $0.removeFromSuperlayer() }
         keyLayers.removeAll(keepingCapacity: true)
-        expandGutterRect = nil
-        emojiKeyRect = nil
         retryKeyRect = nil
 
         let W = bounds.width
@@ -2000,29 +1609,9 @@ final class MultiThumbCanvasView: UIView {
 
         let (alphaFill, specialFill, accentFill, textColor, _) = paletteColors()
 
-        // Render One-Handed expand chevron button if docked Left (1) or Right (2)
-        if snap.one_handed == 1 || snap.one_handed == 2 {
-            let gx: CGFloat = (snap.one_handed == 1) ? W * 0.84 : W * 0.02
-            let gRect = CGRect(x: gx, y: H * 0.30, width: W * 0.14, height: H * 0.40)
-            expandGutterRect = gRect
-            let gLayer = CATextLayer()
-            gLayer.frame = gRect
-            gLayer.cornerRadius = 10
-            gLayer.backgroundColor = specialFill
-            gLayer.foregroundColor = accentFill
-            gLayer.alignmentMode = .center
-            gLayer.fontSize = 24
-            gLayer.contentsScale = UIScreen.main.scale
-            gLayer.string = (snap.one_handed == 1) ? "›" : "‹"
-            layer.addSublayer(gLayer)
-            keyLayers.append(gLayer)
-        }
-
         for key in snap.keys {
-            if key.kind == "globe" && !showGlobe { continue }
-
             // Full-width bottom-left 123 / ABC button (symmetrical with Return on the right)
-            if key.kind == "symbols" && snap.one_handed == 0 {
+            if key.kind == "symbols" {
                 let symFrame = CGRect(x: 0.0166 * W, y: key.y * H, width: 0.2310 * W, height: key.h * H)
                 let symLayer = makeKeycapLayer(frame: symFrame, fill: specialFill)
                 let symTxt = makeCenteredTextLayer(
@@ -2039,7 +1628,7 @@ final class MultiThumbCanvasView: UIView {
 
             // Left third of the spacebar zone is a dedicated Retry/Cycle Autocorrect button (`↻`) for the left thumb;
             // right two-thirds is the CrispKey spacebar for the right thumb!
-            if key.kind == "space" && snap.one_handed == 0 {
+            if key.kind == "space" {
                 let retryFrame = CGRect(x: 0.2620 * W, y: key.y * H, width: 0.1450 * W, height: key.h * H)
                 let spaceFrame = CGRect(x: 0.4205 * W, y: key.y * H, width: 0.3170 * W, height: key.h * H)
                 retryKeyRect = retryFrame
@@ -2082,7 +1671,7 @@ final class MultiThumbCanvasView: UIView {
             }
 
             let frame: CGRect
-            if key.kind == "return" && snap.one_handed == 0 {
+            if key.kind == "return" {
                 frame = CGRect(x: 0.7525 * W, y: key.y * H, width: 0.2310 * W, height: key.h * H)
             } else {
                 frame = CGRect(x: key.x * W, y: key.y * H, width: key.w * W, height: key.h * H)
@@ -2351,14 +1940,6 @@ final class MultiThumbCanvasView: UIView {
         for touch in touches {
             totalTouchesBegan += 1
             let pt = touch.location(in: self)
-            if let gRect = expandGutterRect, gRect.contains(pt) {
-                delegate?.canvasDidExpandFullWidth()
-                continue
-            }
-            if let eRect = emojiKeyRect, eRect.contains(pt) {
-                delegate?.canvasDidTapEmojiButton()
-                continue
-            }
             if let rRect = retryKeyRect, rRect.insetBy(dx: -3, dy: -4).contains(pt) {
                 if layoutSnapshot?.symbols_mode == true {
                     let id = ObjectIdentifier(touch)

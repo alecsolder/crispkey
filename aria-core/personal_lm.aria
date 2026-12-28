@@ -1,0 +1,114 @@
+// Adaptive On-Device Personal Bigram Language Model (`PersonalLM`).
+// Bounded strictly to 512 entries (<32 KB RAM) with compact TSV export/import.
+
+#[derive(Clone)]
+pub struct PersonalBigram {
+    pub prev_lower: String,
+    pub next_display: String,
+    pub count: u32,
+}
+
+pub struct PersonalLM {
+    pub bigrams: Vec<PersonalBigram>,
+    pub alloc: Alloc,
+}
+
+impl PersonalLM {
+    pub fn new(alloc: Alloc) -> PersonalLM {
+        PersonalLM {
+            bigrams: Vec::with_capacity(128, alloc),
+            alloc,
+        }
+    }
+
+    pub fn record_transition(&mut self, prev_lower: Option<&str>, next_display: &str) {
+        let Some(prev) = prev_lower else { return; };
+        let clean = next_display.trim();
+        if prev.is_empty() || clean.is_empty() || clean.len() > 28 {
+            return;
+        }
+        for i in 0..self.bigrams.len() {
+            if self.bigrams[i].prev_lower.as_str() == prev
+                && self.bigrams[i].next_display.as_str().eq_ignore_ascii_case(clean)
+            {
+                self.bigrams[i].count = self.bigrams[i].count.saturating_add(1);
+                self.bigrams[i].next_display = String::from(clean, self.alloc);
+                return;
+            }
+        }
+        if self.bigrams.len() >= 512 {
+            let mut evict: Option<usize> = None;
+            for i in 0..self.bigrams.len() {
+                if self.bigrams[i].count <= 1 {
+                    evict = Some(i);
+                    break;
+                }
+            }
+            if let Some(pos) = evict {
+                let _ = self.bigrams.remove(pos);
+            } else {
+                return;
+            }
+        }
+        self.bigrams.push(PersonalBigram {
+            prev_lower: String::from(prev, self.alloc),
+            next_display: String::from(clean, self.alloc),
+            count: 1,
+        });
+    }
+
+    pub fn personal_boost(&self, prev_lower: Option<&str>, candidate_lower: &str) -> f32 {
+        let Some(prev) = prev_lower else { return 0.0; };
+        for i in 0..self.bigrams.len() {
+            let b = &self.bigrams[i];
+            if b.prev_lower.as_str() == prev && b.next_display.as_str().eq_ignore_ascii_case(candidate_lower) {
+                let score = 0.95 + (b.count as f32).ln() * 0.85;
+                return if score > 3.2 { 3.2 } else { score };
+            }
+        }
+        0.0
+    }
+
+    pub fn top_next_for(&self, prev_lower: &str, out: &mut Vec<(String, f32)>) {
+        for i in 0..self.bigrams.len() {
+            let b = &self.bigrams[i];
+            if b.prev_lower.as_str() == prev_lower {
+                let sc = 3.0 + (b.count as f32) * 0.75;
+                out.push((b.next_display.clone(), sc));
+            }
+        }
+    }
+
+    pub fn export_tsv(&self, alloc: Alloc) -> String {
+        let mut s = String::with_capacity(self.bigrams.len() * 20, alloc);
+        for i in 0..self.bigrams.len() {
+            let b = &self.bigrams[i];
+            s.push_str(b.prev_lower.as_str());
+            s.push('\t');
+            s.push_str(b.next_display.as_str());
+            s.push('\t');
+            s.push_str(format!(alloc, "{}", b.count).as_str());
+            s.push('\n');
+        }
+        s
+    }
+
+    pub fn import_tsv(&mut self, data: &str) {
+        let mut lines = data.lines();
+        while let Some(line) = lines.next() {
+            let mut parts = line.split("\t");
+            let Some(p) = parts.next() else { continue; };
+            let Some(n) = parts.next() else { continue; };
+            let Some(c_str) = parts.next() else { continue; };
+            if let Ok(cnt) = c_str.parse::<u32>() {
+                if !p.is_empty() && !n.is_empty() && self.bigrams.len() < 512 {
+                    self.bigrams.push(PersonalBigram {
+                        prev_lower: String::from(p, self.alloc),
+                        next_display: String::from(n, self.alloc),
+                        count: if cnt < 1 { 1 } else { cnt },
+                    });
+                }
+            }
+        }
+    }
+}

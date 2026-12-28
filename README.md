@@ -1,22 +1,33 @@
-# CrispKey v3.0 — 20,950-Word Rust POPCNT Succinct-Trie + Zero-Conflict DTW Swipe iOS Keyboard
+# CrispKey (Aria Core)
 
-An endgame iPhone keyboard engineered to eliminate every modern iOS typing regression while staying **<4 MB RAM** (<8% of Apple's ~50 MB `UIInputViewController` Jetsam kill threshold):
+A fast, offline, privacy-first iOS keyboard powered by **[Aria](https://github.com/AriaFallah/a)** (`aria-core/`) with a thin native UIKit/CoreAnimation `UIInputViewController` shell (`ios/`).
 
-## Flagship v3.0 Capabilities
-1. **20,950-Word Morphological Lexicon + 20-Byte `POPCNT` Succinct Arena Trie** (`rust-core/src/dict_data.rs`, `lexicon.rs`):
-   - `5.8×` smaller trie nodes (`child_mask: u32 + edge_offset: u32` via hardware `POPCNT`) expanding ~5,000 categorized English + tech roots into **20,950 unique words** in `<4 ms`.
-   - Zero-switch bilingual loanword diacritics (`café`, `mañana`, `jalapeño`, `naïve`, `touché`, `cliché`), proper day/month/brand capitalization (`iPhone`, `iOS`, `Bluesky`, `Tailscale`, `NixOS`), and 150+ contractions/bigrams/trigrams.
-2. **Pre-Tap Next-Word Prediction + Persistent On-Device Personal Bigram LM** (`rust-core/src/personal_lm.rs`):
-   - Predicts your top-3 next words *before* you touch a key (`"On my "` → `way / phone / mind`), learns your personal word transitions on-device, and persists across sessions via App Group / LocalStorage TSV sync.
-3. **"Swipe That Doesn't Suck" — Dual-Gate SHARK2 / Banded-DTW Corner-Anchor Engine** (`rust-core/src/swipe.rs`):
-   - **0% false swipe triggers during fast 2-thumb tap typing** (requires single active thumb + cumulative arc `>= 0.22`).
-   - **95.0% Top-1 / 100.0% Top-3 (`40/40`) accuracy** across 40 noisy trajectories against the full 20,950-word lexicon.
-   - Smart post-swipe spacing (`"Hello world!"` with clean punctuation attachment, 1-tap alternate chip swap, and 1-tap whole-word `⌫` delete).
-4. **Per-Thumb Dynamic 26-Key Hitbox Auto-Calibration + In-Place `⇧` Case-Cycling** (`rust-core/src/calibration.rs`):
-   - Clamped EMA model physically adapts each key's Gaussian center `(cx, cy)` to your personal left/right thumb landing bias (visualized live as emerald drift markers on `:8899`).
-   - Tapping `⇧` while a tapped or swiped word is active cycles `lower` → `Title` → `UPPER` in-place without sticky CapsLock.
-5. **Slack-Style `::query` Live Inline Emoji Search + 150+ Emoji/Math/Kaomoji/Clipboard Drawer** (`rust-core/src/emoji_catalog.rs`):
-   - Type `::salute` + Space → `🫡 `, `::crab` → `🦀 `, `::table` → `(╯°□°)╯︵ ┻━┻ `, `::arrow` → `→ ` (with live chip preview as you type `::sal` and 1-tap `⌫` undo!), plus a full `😊` searchable picker & 8-slot ephemeral clipboard ring.
-6. **Smart Quote/Paren/Code Pair Wrapper, 32-Step `↶`/`↷` Undo/Redo & iOS Production Polish**:
-   - Wrap active/swiped words in `"…"`, `(…)`, or `` `…` `` (or step the cursor inside empty pairs automatically).
-   - Full VoiceOver `UIAccessibilityElement` key container, App Group signing entitlements (`ios/CrispKey.entitlements`), Portrait/Landscape/iPad adaptive height, and native `UIInputViewAudioFeedback` click audio.
+## Architecture
+
+- **`aria-core/`** — 100% pure Aria (`edition = "2026"`, zero external dependencies outside Aria `std`):
+  - `lexicon.aria` + `corpus_words.aria` + `dict_data.aria`: 25,000+ word 20-byte POPCNT succinct trie (`u32::count_ones()`), contractions, bigrams, trigrams, and `::shortcode:` inline emoji expansion.
+  - `calibration.aria`: Hierarchical Spatial Backoff + Rotational Dual Gaussian posture/travel-aware elliptical touch model (`#[no_panic]` + statically proved `requires idx < 26` / `ensures result < 3` contracts).
+  - `layout.aria`: iPhone QWERTY/Symbols geometry + Anchored Dynamic Invisible Key-Target Resizing.
+  - `decoder.aria`: Elliptical spatial beam search with transposition, missing/extra letter, adjacent-key, and missed-space recovery.
+  - `context_lm.aria`: 2-word retroactive contextual beam disambiguation (`were going` → `we're going`, `its fine` → `it's fine`, `more then` → `more than`, etc.).
+  - `swipe.aria`: Banded-DTW + corner-anchor continuous glide decoder.
+  - `crispkey_core.aria`: Stateful `CrispEngine` + 21-function C-ABI (`#[export(c)]`) auto-exported to `aria-core/include/crispkey.h` via `aria bindgen --c`.
+- **`ios/`** — Thin UIKit + CoreAnimation 120Hz `UIInputViewController` (`CrispKeyExtension`) & minimal playground host app (`CrispKeyHostApp`).
+- **`scripts/build-ios-aria.sh`** — Runs `aria test`, regenerates `aria-core/include/crispkey.h`, and compiles `libcrispkey_core.a` (~901 KB) for both `aarch64-ios` and `aarch64-ios-sim`.
+
+> The previous Rust v3 implementation is archived at git tag `rust-v3-archive`.
+
+## Building for iPhone
+
+```bash
+# 1. Test, bindgen, and build Aria iOS static libraries
+ARIA_BIN=/path/to/aria ./scripts/build-ios-aria.sh
+
+# 2. Generate Xcode project and build
+cd ios
+xcodegen generate
+xcodebuild -project CrispKey.xcodeproj -scheme CrispKey -configuration Release \
+  -destination 'generic/platform=iOS' build
+```
+
+See [`ARIA_FEEDBACK.md`](./ARIA_FEEDBACK.md) for real-world language, compiler, and iOS FFI/UIKit feedback from porting CrispKey from Rust to Aria.

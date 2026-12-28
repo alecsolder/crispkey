@@ -1,0 +1,384 @@
+// Keyboard geometry, normalized hit targets, secondary long-press symbols,
+// Posture- & Travel-Aware Elliptical Gaussian scoring, and Anchored Dynamic Key-Target Resizing.
+
+use calibration::ThumbCalibrator;
+use lexicon::Lexicon;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ShiftState {
+    Lower,
+    ShiftOnce,
+    CapsLock,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum KeyKind {
+    Char(char),
+    Shift,
+    Backspace,
+    SymbolsToggle,
+    Space,
+    Return,
+}
+
+#[derive(Clone, Copy)]
+pub struct KeyCap {
+    pub kind: KeyKind,
+    pub label_lower: char,
+    pub label_upper: char,
+    pub secondary: Option<char>,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub cx: f32,
+    pub cy: f32,
+}
+
+#[inline(always)]
+fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+#[inline(always)]
+fn f32_abs(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+#[inline(always)]
+fn is_ascii_alpha(c: char) -> bool {
+    let u = c as u32;
+    (u >= 97 && u <= 122) || (u >= 65 && u <= 90)
+}
+
+#[inline(always)]
+fn to_ascii_lower(c: char) -> char {
+    let u = c as u32;
+    if u >= 65 && u <= 90 { (u + 32) as u8 as char } else { c }
+}
+
+#[inline(always)]
+fn to_ascii_upper(c: char) -> char {
+    let u = c as u32;
+    if u >= 97 && u <= 122 { (u - 32) as u8 as char } else { c }
+}
+
+pub struct KeyboardLayout {
+    pub symbols_mode: bool,
+    pub keys: Vec<KeyCap>,
+    pub sigma_x: f32,
+    pub sigma_y: f32,
+}
+
+impl KeyboardLayout {
+    pub fn new(alloc: Alloc) -> KeyboardLayout {
+        let mut layout = KeyboardLayout {
+            symbols_mode: false,
+            keys: Vec::with_capacity(34, alloc),
+            sigma_x: 0.056,
+            sigma_y: 0.072,
+        };
+        layout.rebuild();
+        layout
+    }
+
+    pub fn rebuild(&mut self) {
+        self.keys.clear();
+        // Exact Apple iOS 27 Portrait Keyboard proportions (measured 1:1 from iPhone 17 Pro Max):
+        // 4-row canvas = 227pt (7pt top/bottom edge pad, 4 x 45pt keys, 3 x 11pt vertical row gaps)
+        let v_pad_edge: f32 = 7.0 / 227.0;
+        let v_gap: f32 = 11.0 / 227.0;
+        let row_h: f32 = 45.0 / 227.0;
+        self.sigma_x = 0.056;
+        self.sigma_y = (row_h + v_gap) * 0.33;
+
+        let margin_x: f32 = 0.01485;
+        let h_gap: f32 = 0.01345;
+        let alpha_kw: f32 = (1.0 - 2.0 * margin_x - 9.0 * h_gap) / 10.0;
+
+        let y0 = v_pad_edge;
+        let y1 = v_pad_edge + (row_h + v_gap);
+        let y2 = v_pad_edge + 2.0 * (row_h + v_gap);
+        let y3 = v_pad_edge + 3.0 * (row_h + v_gap);
+        let side_w: f32 = 0.11465;
+
+        if !self.symbols_mode {
+            let row1: [(char, Option<char>); 10] = [
+                ('q', Some('1')), ('w', Some('2')), ('e', Some('3')), ('r', Some('4')), ('t', Some('5')),
+                ('y', Some('6')), ('u', Some('7')), ('i', Some('8')), ('o', Some('9')), ('p', Some('0')),
+            ];
+            self.push_fixed_pitch_row(&row1, y0, row_h, alpha_kw, h_gap);
+
+            let row2: [(char, Option<char>); 9] = [
+                ('a', Some('@')), ('s', Some('#')), ('d', Some('$')),
+                ('f', Some('%')), ('g', Some('&')), ('h', Some('-')),
+                ('j', Some('+')), ('k', Some('(')), ('l', Some(')')),
+            ];
+            self.push_fixed_pitch_row(&row2, y1, row_h, alpha_kw, h_gap);
+
+            self.push_special(KeyKind::Shift, '^', '^', margin_x, y2, side_w, row_h);
+            let row3: [(char, Option<char>); 7] = [
+                ('z', Some('*')), ('x', Some('"')), ('c', Some('\'')),
+                ('v', Some(':')), ('b', Some(';')), ('n', Some('!')),
+                ('m', Some('?')),
+            ];
+            self.push_fixed_pitch_row(&row3, y2, row_h, alpha_kw, h_gap);
+            self.push_special(KeyKind::Backspace, '<', '<', 1.0 - margin_x - side_w, y2, side_w, row_h);
+        } else {
+            let srow1: [(char, Option<char>); 10] = [
+                ('1', None), ('2', None), ('3', None), ('4', None), ('5', None),
+                ('6', None), ('7', None), ('8', None), ('9', None), ('0', Some('+')),
+            ];
+            self.push_fixed_pitch_row(&srow1, y0, row_h, alpha_kw, h_gap);
+
+            let srow2: [(char, Option<char>); 10] = [
+                ('-', Some('_')), ('/', None), (':', None), (';', None), ('(', None),
+                (')', None), ('$', None), ('&', None), ('@', None), ('"', None),
+            ];
+            self.push_fixed_pitch_row(&srow2, y1, row_h, alpha_kw, h_gap);
+
+            self.push_special(KeyKind::Shift, '#', '#', margin_x, y2, side_w, row_h);
+            let srow3: [(char, Option<char>); 5] = [
+                ('.', None), (',', None), ('?', None), ('!', None), ('\'', None),
+            ];
+            let s3_start: f32 = 0.1624125;
+            let s3_total: f32 = 1.0 - 2.0 * s3_start;
+            self.push_alpha_row(&srow3, y2, row_h, s3_start, s3_total);
+            self.push_special(KeyKind::Backspace, '<', '<', 1.0 - margin_x - side_w, y2, side_w, row_h);
+        }
+
+        let corner_w: f32 = 0.23142;
+        let space_x = margin_x + corner_w + margin_x;
+        let space_w = 1.0 - 2.0 * space_x;
+        self.push_special(KeyKind::SymbolsToggle, '1', 'A', margin_x, y3, corner_w, row_h);
+        self.push_special(KeyKind::Space, ' ', ' ', space_x, y3, space_w, row_h);
+        self.push_special(KeyKind::Return, '\n', '\n', 1.0 - margin_x - corner_w, y3, corner_w, row_h);
+    }
+
+    fn push_fixed_pitch_row(&mut self, items: &[(char, Option<char>)], y: f32, h: f32, kw: f32, gap: f32) {
+        let n = items.len() as f32;
+        let total_w = n * kw + (n - 1.0) * gap;
+        let start_x = (1.0 - total_w) * 0.5;
+        for i in 0..items.len() {
+            let item = items[i];
+            let x = start_x + (i as f32) * (kw + gap);
+            self.keys.push(KeyCap {
+                kind: KeyKind::Char(item.0),
+                label_lower: item.0,
+                label_upper: to_ascii_upper(item.0),
+                secondary: item.1,
+                x,
+                y,
+                w: kw,
+                h,
+                cx: x + kw * 0.5,
+                cy: y + h * 0.5,
+            });
+        }
+    }
+
+    fn push_alpha_row(&mut self, items: &[(char, Option<char>)], y: f32, h: f32, start_x: f32, total_w: f32) {
+        let gap: f32 = 0.010;
+        let n = items.len() as f32;
+        let kw = (total_w - gap * (n - 1.0)) / n;
+        for i in 0..items.len() {
+            let item = items[i];
+            let x = start_x + (i as f32) * (kw + gap);
+            self.keys.push(KeyCap {
+                kind: KeyKind::Char(item.0),
+                label_lower: item.0,
+                label_upper: to_ascii_upper(item.0),
+                secondary: item.1,
+                x,
+                y,
+                w: kw,
+                h,
+                cx: x + kw * 0.5,
+                cy: y + h * 0.5,
+            });
+        }
+    }
+
+    fn push_special(&mut self, kind: KeyKind, lo: char, hi: char, x: f32, y: f32, w: f32, h: f32) {
+        self.keys.push(KeyCap {
+            kind,
+            label_lower: lo,
+            label_upper: hi,
+            secondary: None,
+            x,
+            y,
+            w,
+            h,
+            cx: x + w * 0.5,
+            cy: y + h * 0.5,
+        });
+    }
+
+    pub fn nearest_key(&self, x: f32, y: f32) -> KeyCap {
+        let mut best = self.keys[0];
+        let mut best_d2: f32 = 1_000_000.0;
+        for i in 0..self.keys.len() {
+            let k = self.keys[i];
+            let clamped_x = f32_clamp(x, k.x, k.x + k.w);
+            let clamped_y = f32_clamp(y, k.y, k.y + k.h);
+            let dx_box = x - clamped_x;
+            let dy_box = y - clamped_y;
+            let dx_c = (x - k.cx) * 0.12;
+            let dy_c = (y - k.cy) * 0.12;
+            let d2 = dx_box * dx_box + dy_box * dy_box + dx_c * dx_c + dy_c * dy_c;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = k;
+            }
+        }
+        best
+    }
+
+    /// Return top-6 alphabetic key candidates and their 2D Elliptical Gaussian log-probabilities.
+    pub fn spatial_alpha_distribution_elliptical(
+        &self,
+        x: f32,
+        y: f32,
+        calibrator: Option<&ThumbCalibrator>,
+        prev_tap: Option<(f32, f32)>,
+        alloc: Alloc,
+    ) -> Vec<(char, f32)> {
+        let mut out: Vec<(char, f32)> = Vec::with_capacity(8, alloc);
+        let mut best_ch = 'e';
+        let mut best_lp: f32 = -1_000_000.0;
+
+        let sx = if self.sigma_x > 0.001 { self.sigma_x } else { 0.056 };
+        let sy = if self.sigma_y > 0.001 { self.sigma_y } else { 0.072 };
+
+        for i in 0..self.keys.len() {
+            let k = self.keys[i];
+            if let KeyKind::Char(ch) = k.kind {
+                if is_ascii_alpha(ch) {
+                    let lo = to_ascii_lower(ch);
+                    let idx = ((lo as u32) - 97) as usize;
+                    let log_p = if idx < 26 {
+                        if let Some(cal) = calibrator {
+                            cal.elliptical_log_prob(idx, x, y, k.cx, k.cy, sx, sy, prev_tap)
+                        } else {
+                            let dx = x - k.cx;
+                            let dy = y - k.cy;
+                            -0.5 * (dx * dx / (sx * sx) + dy * dy / (sy * sy))
+                        }
+                    } else {
+                        -100.0
+                    };
+                    if log_p > best_lp {
+                        best_lp = log_p;
+                        best_ch = lo;
+                    }
+                    if log_p > -6.5 {
+                        out.push((lo, log_p));
+                    }
+                }
+            }
+        }
+
+        if out.is_empty() {
+            out.push((best_ch, best_lp));
+        }
+
+        // Insertion sort descending
+        let mut i: usize = 1;
+        while i < out.len() {
+            let mut j = i;
+            while j > 0 && out[j].1 > out[j - 1].1 {
+                out.swap(j, j - 1);
+                j -= 1;
+            }
+            i += 1;
+        }
+        if out.len() > 6 {
+            out.truncate(6);
+        }
+        out
+    }
+
+    /// Anchored Dynamic "Invisible" Key-Target Resizing (Gunawardana, Paek & Meek, ACM IUI 2010).
+    pub fn resolve_anchored_dynamic_key(
+        &self,
+        x: f32,
+        y: f32,
+        prefix_lower: &str,
+        lexicon: &Lexicon,
+        calibrator: Option<&ThumbCalibrator>,
+        prev_tap: Option<(f32, f32)>,
+    ) -> KeyCap {
+        let geom = self.nearest_key(x, y);
+        let KeyKind::Char(geom_ch) = geom.kind else { return geom; };
+        if !is_ascii_alpha(geom_ch) {
+            return geom;
+        }
+
+        // Anchor core protection (58% W x 64% H): deliberate center taps NEVER warp.
+        if f32_abs(x - geom.cx) <= geom.w * 0.29 && f32_abs(y - geom.cy) <= geom.h * 0.32 {
+            return geom;
+        }
+
+        let Some(prefix_node) = lexicon.walk_prefix(prefix_lower) else { return geom; };
+
+        let mut best_key = geom;
+        let mut best_score: f32 = -1_000_000.0;
+        let geom_lo = to_ascii_lower(geom_ch);
+
+        let sx = if self.sigma_x > 0.001 { self.sigma_x } else { 0.056 };
+        let sy = if self.sigma_y > 0.001 { self.sigma_y } else { 0.072 };
+
+        for i in 0..self.keys.len() {
+            let k = self.keys[i];
+            let KeyKind::Char(ch) = k.kind else { continue; };
+            if !is_ascii_alpha(ch) {
+                continue;
+            }
+            let dx_raw = x - k.cx;
+            let dy_raw = y - k.cy;
+            let dist = (dx_raw * dx_raw + dy_raw * dy_raw).sqrt();
+            if dist > 0.125 {
+                continue;
+            }
+
+            let lo = to_ascii_lower(ch);
+            let idx = ((lo as u32) - 97) as usize;
+            if idx >= 26 {
+                continue;
+            }
+            let spatial_lp = if let Some(cal) = calibrator {
+                cal.elliptical_log_prob(idx, x, y, k.cx, k.cy, sx, sy, prev_tap)
+            } else {
+                -0.5 * (dx_raw * dx_raw / (sx * sx) + dy_raw * dy_raw / (sy * sy))
+            };
+
+            let child = lexicon.child_at(prefix_node, idx);
+            let lm_prior: f32 = if child != 0 {
+                let sub = lexicon.nodes[child].max_subtree_score;
+                let norm_sub = if sub > -999_000.0 { f32_clamp(sub + 4.0, 0.0, 4.0) } else { 0.0 };
+                0.30 * norm_sub
+            } else {
+                -1.35
+            };
+
+            let geom_tie: f32 = if lo == geom_lo { 0.18 } else { 0.0 };
+            let total = spatial_lp + lm_prior + geom_tie;
+            if total > best_score {
+                best_score = total;
+                best_key = k;
+            }
+        }
+        best_key
+    }
+
+    pub fn key_center_for_char(&self, target: char) -> Option<(f32, f32)> {
+        let t = to_ascii_lower(target);
+        for i in 0..self.keys.len() {
+            let k = self.keys[i];
+            if k.kind == KeyKind::Char(t) {
+                return Some((k.cx, k.cy));
+            }
+        }
+        None
+    }
+}

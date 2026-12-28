@@ -1,4 +1,4 @@
-name: Build CrispKey iOS IPA
+name: Build CrispKey iOS IPA (Aria Core)
 
 on:
   workflow_dispatch:
@@ -7,24 +7,28 @@ on:
 
 jobs:
   build-ipa:
-    runs-on: macos-26-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust & XcodeGen
-        run: |
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          brew install xcodegen
+      - name: Install XcodeGen
+        run: brew install xcodegen
 
-      - name: Run Rust spatial decoder tests & build iOS staticlibs
+      - name: Build Aria compiler
         run: |
-          (cd rust-core && cargo test --release)
-          chmod +x scripts/build-ios-rust.sh
-          ./scripts/build-ios-rust.sh
+          git clone --depth 1 https://github.com/AriaFallah/a.git /tmp/aria
+          cd /tmp/aria
+          ./x build
 
-      - name: Build unsigned CrispKey.ipa (ready for SideStore / AltStore / Feather)
+      - name: Run Aria tests, generate C header, and build iOS staticlibs
+        run: |
+          chmod +x scripts/build-ios-aria.sh
+          ARIA_BIN=/tmp/aria/target/aria ./scripts/build-ios-aria.sh
+
+      - name: Generate Xcode project and build unsigned CrispKey.ipa
         run: |
           cd ios
+          xcodegen generate
           xcodebuild \
             -project CrispKey.xcodeproj \
             -scheme CrispKey \

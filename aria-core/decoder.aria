@@ -1,0 +1,627 @@
+// Viterbi / Beam-Search Spatial + Fuzzy Tap Decoder.
+//
+// Combines:
+// - 2D Elliptical Gaussian beam search over the POPCNT succinct trie
+// - Transpositions, doubled/extra letters, missing letters, adjacent-key substitutions
+// - Missed-space word splitting (`inthe` / `inbthe` -> `in the`)
+// - Ambiguous contraction surfacing (`were` -> `we're`, `its` -> `it's`, etc.)
+// - Inline `::query` and `:shortcode:` emoji search
+
+use calibration::ThumbCalibrator;
+use dict_data;
+use layout::{KeyKind, KeyboardLayout};
+use lexicon::{Lexicon, NO_WORD};
+use personal_lm::PersonalLM;
+
+const BEAM_WIDTH: usize = 32;
+
+#[derive(Clone)]
+pub struct Candidate {
+    pub text: String,
+    pub score: f32,
+    pub is_literal: bool,
+    pub auto_commit_eligible: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BeamState {
+    node_idx: usize,
+    spatial_log_p: f32,
+}
+
+struct ScoredItem {
+    text: String,
+    score: f32,
+    auto_ok: bool,
+}
+
+const AMBIG_CONTRACTIONS: [(&str, &str, bool); 11] = [
+    ("were", "we're", false),
+    ("its", "it's", false),
+    ("well", "we'll", false),
+    ("hes", "he's", true),
+    ("shes", "she's", true),
+    ("hell", "he'll", false),
+    ("shell", "she'll", false),
+    ("id", "I'd", false),
+    ("ill", "I'll", false),
+    ("cant", "can't", true),
+    ("wont", "won't", true),
+];
+
+fn apply_casing(display: &str, initial_shifted: bool, all_caps: bool, alloc: Alloc) -> String {
+    if all_caps {
+        let mut s = String::from(display, alloc);
+        s.make_ascii_uppercase();
+        return s;
+    }
+    let db = display.as_bytes();
+    let mut has_internal_upper = false;
+    let mut i: usize = 1;
+    while i < db.len() {
+        if db[i] >= b'A' && db[i] <= b'Z' {
+            has_internal_upper = true;
+            break;
+        }
+        i += 1;
+    }
+    if initial_shifted && !has_internal_upper && !db.is_empty() && db[0] >= b'a' && db[0] <= b'z' {
+        let mut s = String::with_capacity(db.len(), alloc);
+        s.push((db[0] - 32) as char);
+        s.push_str(&display[1..db.len()]);
+        return s;
+    }
+    String::from(display, alloc)
+}
+
+fn upsert_candidate(list: &mut Vec<ScoredItem>, text: String, score: f32, auto_ok: bool) {
+    for i in 0..list.len() {
+        if list[i].text.as_str() == text.as_str() {
+            if score > list[i].score {
+                list[i].score = score;
+            }
+            list[i].auto_ok = list[i].auto_ok || auto_ok;
+            return;
+        }
+    }
+    list.push(ScoredItem { text, score, auto_ok });
+}
+
+fn alpha_lower_eq(display: &str, raw_lower: &str) -> bool {
+    let db = display.as_bytes();
+    let rb = raw_lower.as_bytes();
+    let mut r_idx: usize = 0;
+    for i in 0..db.len() {
+        let b = db[i];
+        let lo = if b >= b'A' && b <= b'Z' {
+            b + 32
+        } else if b >= b'a' && b <= b'z' {
+            b
+        } else {
+            continue;
+        };
+        if r_idx >= rb.len() || rb[r_idx] != lo {
+            return false;
+        }
+        r_idx += 1;
+    }
+    r_idx == rb.len()
+}
+
+pub fn decode(
+    layout: &KeyboardLayout,
+    lexicon: &Lexicon,
+    personal_lm: &PersonalLM,
+    calibrator: Option<&ThumbCalibrator>,
+    taps: &[(f32, f32)],
+    raw_typed: &str,
+    initial_shifted: bool,
+    all_caps: bool,
+    prev_word_lower: Option<&str>,
+    alloc: Alloc,
+) -> Vec<Candidate> {
+    if raw_typed.is_empty() {
+        return Vec::new(alloc);
+    }
+
+    // 0. Slack-style `::query` or `:shortcode` live emoji search
+    if let Some(rest) = raw_typed.strip_prefix("::") {
+        let clean_q = rest.trim_matches(":").to_ascii_lowercase(alloc);
+        let mut results: Vec<Candidate> = Vec::with_capacity(3, alloc);
+        if clean_q.is_empty() {
+            let defaults: [&str; 3] = ["🔥", "💀", "😂"];
+            for i in 0..3 {
+                results.push(Candidate {
+                    text: String::from(defaults[i], alloc),
+                    score: 15.0,
+                    is_literal: false,
+                    auto_commit_eligible: false,
+                });
+            }
+        } else {
+            if let Some(exact) = lexicon.lookup_emoji_shortcode(clean_q.as_str()) {
+                results.push(Candidate {
+                    text: String::from(exact, alloc),
+                    score: 120.0,
+                    is_literal: false,
+                    auto_commit_eligible: true,
+                });
+            }
+            for i in 0..dict_data::EMOJI_SHORTCODES.len() {
+                if results.len() >= 2 {
+                    break;
+                }
+                let pair = dict_data::EMOJI_SHORTCODES[i];
+                if pair.0.contains(clean_q.as_str()) {
+                    let mut dup = false;
+                    for k in 0..results.len() {
+                        if results[k].text.as_str() == pair.1 {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if !dup {
+                        let is_first = results.is_empty();
+                        results.push(Candidate {
+                            text: String::from(pair.1, alloc),
+                            score: if is_first { 100.0 } else { 80.0 },
+                            is_literal: false,
+                            auto_commit_eligible: is_first,
+                        });
+                    }
+                }
+            }
+            results.push(Candidate {
+                text: String::from(raw_typed, alloc),
+                score: 5.0,
+                is_literal: true,
+                auto_commit_eligible: false,
+            });
+        }
+        return results;
+    }
+
+    if let Some(short_pref) = raw_typed.strip_prefix(":") {
+        if !short_pref.is_empty() {
+            let low = short_pref.to_ascii_lowercase(alloc);
+            let mut matches: Vec<Candidate> = Vec::with_capacity(3, alloc);
+            for i in 0..dict_data::EMOJI_SHORTCODES.len() {
+                if matches.len() >= 2 {
+                    break;
+                }
+                let pair = dict_data::EMOJI_SHORTCODES[i];
+                if pair.0.starts_with(low.as_str()) {
+                    matches.push(Candidate {
+                        text: String::from(pair.1, alloc),
+                        score: 20.0 - (pair.0.len() as f32) * 0.1,
+                        is_literal: false,
+                        auto_commit_eligible: pair.0 == low.as_str(),
+                    });
+                }
+            }
+            matches.push(Candidate {
+                text: String::from(raw_typed, alloc),
+                score: 5.0,
+                is_literal: true,
+                auto_commit_eligible: false,
+            });
+            return matches;
+        }
+    }
+
+    // Check pure ASCII alphabetic token
+    let raw_bytes = raw_typed.as_bytes();
+    let mut is_pure_alpha = taps.len() == raw_bytes.len();
+    if is_pure_alpha {
+        for i in 0..raw_bytes.len() {
+            let b = raw_bytes[i];
+            if !((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')) {
+                is_pure_alpha = false;
+                break;
+            }
+        }
+    }
+    if !is_pure_alpha {
+        let mut out: Vec<Candidate> = Vec::with_capacity(1, alloc);
+        out.push(Candidate {
+            text: String::from(raw_typed, alloc),
+            score: 10.0,
+            is_literal: true,
+            auto_commit_eligible: false,
+        });
+        return out;
+    }
+
+    let raw_lower = raw_typed.to_ascii_lowercase(alloc);
+    let rl_bytes = raw_lower.as_bytes();
+    let mut scored: Vec<ScoredItem> = Vec::with_capacity(16, alloc);
+
+    // Compute literal spatial likelihood
+    let mut literal_spatial: f32 = 0.0;
+    for i in 0..taps.len() {
+        let target_ch = rl_bytes[i] as char;
+        let prev_tap = if i > 0 { Some(taps[i - 1]) } else { None };
+        let dist = layout.spatial_alpha_distribution_elliptical(taps[i].0, taps[i].1, calibrator, prev_tap, alloc);
+        let mut lp: f32 = -5.0;
+        for j in 0..dist.len() {
+            if dist[j].0 == target_ch {
+                lp = dist[j].1;
+                break;
+            }
+        }
+        literal_spatial += lp;
+    }
+    let avg_literal_spatial = literal_spatial / (taps.len() as f32);
+
+    // 1. Check if raw_lower itself is a known dictionary word
+    let mut raw_is_known_clean = false;
+    let exact_wid = lexicon.exact_word_id(raw_lower.as_str());
+    let raw_is_in_dict = exact_wid.is_some();
+    if let Some(wid) = exact_wid {
+        let entry = &lexicon.words[wid as usize];
+        let boost = lexicon.bigram_boost(prev_word_lower, entry.canonical.as_str())
+            + personal_lm.personal_boost(prev_word_lower, entry.canonical.as_str());
+        let is_common = entry.log_freq > -3.10;
+        let user_bonus: f32 = if entry.is_user_word {
+            12.0
+        } else if is_common {
+            0.85
+        } else {
+            0.35
+        };
+        let total = literal_spatial + entry.log_freq * 0.65 + boost + user_bonus;
+        let formatted = apply_casing(entry.display.as_str(), initial_shifted, all_caps, alloc);
+        let diff_disp = entry.display.as_str() != raw_typed;
+        scored.push(ScoredItem { text: formatted, score: total, auto_ok: diff_disp });
+        if (is_common && avg_literal_spatial > -0.95) || entry.is_user_word {
+            raw_is_known_clean = true;
+        }
+    }
+
+    // 1b. Ambiguous apostrophe contractions (`were` -> `we're`, `its` -> `it's`, etc.)
+    for i in 0..AMBIG_CONTRACTIONS.len() {
+        let item = AMBIG_CONTRACTIONS[i];
+        if raw_lower.as_str() == item.0 {
+            let formatted = apply_casing(item.1, initial_shifted, all_caps, alloc);
+            let sc = literal_spatial + if item.2 { 2.5 } else { 0.4 };
+            upsert_candidate(&mut scored, formatted, sc, item.2);
+        }
+    }
+
+    // 2. Spatial Elliptical Gaussian Beam Search over flat Trie
+    let mut beam: Vec<BeamState> = Vec::with_capacity(BEAM_WIDTH, alloc);
+    beam.push(BeamState { node_idx: 0, spatial_log_p: 0.0 });
+    let mut next_beam: Vec<BeamState> = Vec::with_capacity(BEAM_WIDTH * 5, alloc);
+
+    for step in 0..taps.len() {
+        next_beam.clear();
+        let prev_tap = if step > 0 { Some(taps[step - 1]) } else { None };
+        let key_probs = layout.spatial_alpha_distribution_elliptical(taps[step].0, taps[step].1, calibrator, prev_tap, alloc);
+        for bi in 0..beam.len() {
+            let st = beam[bi];
+            for ki in 0..key_probs.len() {
+                let kp = key_probs[ki];
+                let c_idx = ((kp.0 as u32) - 97) as usize;
+                let child_node = lexicon.child_at(st.node_idx, c_idx);
+                if child_node != 0 {
+                    next_beam.push(BeamState {
+                        node_idx: child_node,
+                        spatial_log_p: st.spatial_log_p + kp.1,
+                    });
+                }
+            }
+        }
+        // Sort next_beam descending by spatial + subtree prior
+        let mut s_i: usize = 1;
+        while s_i < next_beam.len() {
+            let mut s_j = s_i;
+            while s_j > 0 {
+                let a = next_beam[s_j];
+                let b = next_beam[s_j - 1];
+                let sa = a.spatial_log_p + lexicon.nodes[a.node_idx].max_subtree_score * 0.35;
+                let sb = b.spatial_log_p + lexicon.nodes[b.node_idx].max_subtree_score * 0.35;
+                if sa > sb {
+                    next_beam.swap(s_j, s_j - 1);
+                    s_j -= 1;
+                } else {
+                    break;
+                }
+            }
+            s_i += 1;
+        }
+        if next_beam.len() > BEAM_WIDTH {
+            next_beam.truncate(BEAM_WIDTH);
+        }
+        beam.clear();
+        for k in 0..next_beam.len() {
+            beam.push(next_beam[k]);
+        }
+        if beam.is_empty() {
+            break;
+        }
+    }
+
+    for bi in 0..beam.len() {
+        let st = beam[bi];
+        let node = lexicon.nodes[st.node_idx];
+        if node.word_id != NO_WORD {
+            let entry = &lexicon.words[node.word_id as usize];
+            if !entry.removed {
+                let boost = lexicon.bigram_boost(prev_word_lower, entry.canonical.as_str())
+                    + personal_lm.personal_boost(prev_word_lower, entry.canonical.as_str());
+                let sc = st.spatial_log_p + entry.log_freq * 0.65 + boost;
+                let formatted = apply_casing(entry.display.as_str(), initial_shifted, all_caps, alloc);
+                upsert_candidate(&mut scored, formatted, sc, true);
+            }
+        }
+        if taps.len() >= 2 && node.best_completion_id != NO_WORD && node.best_completion_id != node.word_id {
+            let entry = &lexicon.words[node.best_completion_id as usize];
+            if !entry.removed && entry.canonical.len() > taps.len() {
+                let extra = entry.canonical.len() - taps.len();
+                if extra >= 1 && extra <= 5 {
+                    let boost = lexicon.bigram_boost(prev_word_lower, entry.canonical.as_str())
+                        + personal_lm.personal_boost(prev_word_lower, entry.canonical.as_str());
+                    let comp_sc = st.spatial_log_p + entry.log_freq * 0.60 + boost - 1.35 * (extra as f32);
+                    let formatted = apply_casing(entry.display.as_str(), initial_shifted, all_caps, alloc);
+                    upsert_candidate(&mut scored, formatted, comp_sc, false);
+                }
+            }
+        }
+    }
+
+    // 3. Fuzzy edits (transposition, extra letter, missing letter, adjacent substitution)
+    if rl_bytes.len() >= 2 && rl_bytes.len() <= 28 {
+        // 3a. Adjacent transpositions (`teh` -> `the`), only for OOV tokens
+        if !raw_is_in_dict {
+            let mut buf: Vec<u8> = Vec::with_capacity(rl_bytes.len(), alloc);
+            for k in 0..rl_bytes.len() { buf.push(rl_bytes[k]); }
+            for i in 0..(rl_bytes.len() - 1) {
+                if buf[i] == buf[i + 1] { continue; }
+                buf.swap(i, i + 1);
+                if let Ok(s_str) = str::from_utf8(buf.as_slice()) {
+                    if let Some(wid) = lexicon.exact_word_id(s_str) {
+                        let entry = &lexicon.words[wid as usize];
+                        let boost = lexicon.bigram_boost(prev_word_lower, entry.canonical.as_str());
+                        let sc = literal_spatial - 0.55 + entry.log_freq * 0.65 + boost;
+                        let formatted = apply_casing(entry.display.as_str(), initial_shifted, all_caps, alloc);
+                        upsert_candidate(&mut scored, formatted, sc, true);
+                    }
+                }
+                buf.swap(i, i + 1);
+            }
+        }
+
+        // 3b. Single accidentally doubled/extra character (`thhe` -> `the`), never on valid dict words
+        if !raw_is_in_dict && rl_bytes.len() >= 3 {
+            let mut shorter: Vec<u8> = Vec::with_capacity(rl_bytes.len() - 1, alloc);
+            for i in 0..rl_bytes.len() {
+                shorter.clear();
+                for k in 0..rl_bytes.len() {
+                    if k != i { shorter.push(rl_bytes[k]); }
+                }
+                if let Ok(s_str) = str::from_utf8(shorter.as_slice()) {
+                    if let Some(wid) = lexicon.exact_word_id(s_str) {
+                        let entry = &lexicon.words[wid as usize];
+                        let boost = lexicon.bigram_boost(prev_word_lower, entry.canonical.as_str())
+                            + personal_lm.personal_boost(prev_word_lower, entry.canonical.as_str());
+                        let dup_pen: f32 = if i > 0 && rl_bytes[i] == rl_bytes[i - 1] { 0.45 } else { 1.15 };
+                        let sc = literal_spatial - dup_pen + entry.log_freq * 0.65 + boost;
+                        let formatted = apply_casing(entry.display.as_str(), initial_shifted, all_caps, alloc);
+                        upsert_candidate(&mut scored, formatted, sc, true);
+                    }
+                }
+            }
+        }
+
+        // 3c. Single missing character (`shoudnt` -> `shouldn't`, `uite` -> `quite`)
+        if !raw_is_known_clean && rl_bytes.len() >= 3 && rl_bytes.len() <= 18 {
+            let mut longer: Vec<u8> = Vec::with_capacity(rl_bytes.len() + 1, alloc);
+            for pos in 0..(rl_bytes.len() + 1) {
+                longer.clear();
+                for k in 0..pos { longer.push(rl_bytes[k]); }
+                longer.push(b'a');
+                for k in pos..rl_bytes.len() { longer.push(rl_bytes[k]); }
+                for cand_i in 0..26u8 {
+                    longer[pos] = b'a' + cand_i;
+                    if let Ok(s_str) = str::from_utf8(longer.as_slice()) {
+                        if let Some(wid) = lexicon.exact_word_id(s_str) {
+                            let entry = &lexicon.words[wid as usize];
+                            let boost = lexicon.bigram_boost(prev_word_lower, entry.canonical.as_str())
+                                + personal_lm.personal_boost(prev_word_lower, entry.canonical.as_str());
+                            let pos_pen: f32 = if pos == 0 || pos == rl_bytes.len() { 1.35 } else { 0.95 };
+                            let sc = literal_spatial - pos_pen + entry.log_freq * 0.65 + boost;
+                            let formatted = apply_casing(entry.display.as_str(), initial_shifted, all_caps, alloc);
+                            upsert_candidate(&mut scored, formatted, sc, true);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3d. Single keyboard-adjacent substitution (`wokld` -> `would`, `enojis` -> `emojis`)
+        if !raw_is_known_clean && rl_bytes.len() <= 18 {
+            let mut alpha_centers: [(f32, f32); 26] = [(0.0, 0.0); 26];
+            for ki in 0..layout.keys.len() {
+                let k = layout.keys[ki];
+                if let KeyKind::Char(ch) = k.kind {
+                    let u = ch as u32;
+                    if u >= 97 && u <= 122 {
+                        alpha_centers[(u - 97) as usize] = (k.cx, k.cy);
+                    }
+                }
+            }
+            let mut mutated: Vec<u8> = Vec::with_capacity(rl_bytes.len(), alloc);
+            for k in 0..rl_bytes.len() { mutated.push(rl_bytes[k]); }
+            for pos in 0..mutated.len() {
+                let orig_b = mutated[pos];
+                if orig_b < b'a' || orig_b > b'z' { continue; }
+                let oc = alpha_centers[(orig_b - b'a') as usize];
+                for cand_i in 0..26u8 {
+                    let cand_b = b'a' + cand_i;
+                    if cand_b == orig_b { continue; }
+                    let nc = alpha_centers[cand_i as usize];
+                    let dx = oc.0 - nc.0;
+                    let dy = oc.1 - nc.1;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist <= 0.30 {
+                        mutated[pos] = cand_b;
+                        if let Ok(s_str) = str::from_utf8(mutated.as_slice()) {
+                            if let Some(wid) = lexicon.exact_word_id(s_str) {
+                                let entry = &lexicon.words[wid as usize];
+                                let boost = lexicon.bigram_boost(prev_word_lower, entry.canonical.as_str())
+                                    + personal_lm.personal_boost(prev_word_lower, entry.canonical.as_str());
+                                let sc = literal_spatial - (0.85 + dist * 3.2) + entry.log_freq * 0.65 + boost;
+                                let formatted = apply_casing(entry.display.as_str(), initial_shifted, all_caps, alloc);
+                                upsert_candidate(&mut scored, formatted, sc, true);
+                            }
+                        }
+                    }
+                }
+                mutated[pos] = orig_b;
+            }
+        }
+    }
+
+    // 4. Missed-space word splitting (`inthe` -> `in the`, `inbthe` -> `in the`)
+    if !raw_is_known_clean && rl_bytes.len() >= 4 && rl_bytes.len() <= 20 {
+        for split in 2..(rl_bytes.len() - 1) {
+            let left = &raw_lower.as_str()[0..split];
+            let right = &raw_lower.as_str()[split..rl_bytes.len()];
+            if let (Some(w1), Some(w2)) = (lexicon.exact_word_id(left), lexicon.exact_word_id(right)) {
+                let e1 = &lexicon.words[w1 as usize];
+                let e2 = &lexicon.words[w2 as usize];
+                if e1.log_freq > -2.3 && e2.log_freq > -2.3 {
+                    let pair_boost = lexicon.bigram_boost(Some(e1.canonical.as_str()), e2.canonical.as_str());
+                    let sc = literal_spatial - 0.55 + (e1.log_freq + e2.log_freq) * 0.55 + pair_boost;
+                    let p1 = apply_casing(e1.display.as_str(), initial_shifted, all_caps, alloc);
+                    let p2 = if all_caps {
+                        let mut s2 = e2.display.clone();
+                        s2.make_ascii_uppercase();
+                        s2
+                    } else {
+                        e2.display.clone()
+                    };
+                    let joined = format!(alloc, "{} {}", p1.as_str(), p2.as_str());
+                    upsert_candidate(&mut scored, joined, sc, true);
+                }
+            }
+        }
+        for k in 1..(rl_bytes.len() - 1) {
+            let mid = rl_bytes[k];
+            if mid == b'c' || mid == b'v' || mid == b'b' || mid == b'n' || mid == b'm' {
+                let left = &raw_lower.as_str()[0..k];
+                let right = &raw_lower.as_str()[(k + 1)..rl_bytes.len()];
+                if let (Some(w1), Some(w2)) = (lexicon.exact_word_id(left), lexicon.exact_word_id(right)) {
+                    let e1 = &lexicon.words[w1 as usize];
+                    let e2 = &lexicon.words[w2 as usize];
+                    if e1.log_freq > -2.2 && e2.log_freq > -2.2 {
+                        let pair_boost = lexicon.bigram_boost(Some(e1.canonical.as_str()), e2.canonical.as_str());
+                        let sc = literal_spatial - 0.65 + (e1.log_freq + e2.log_freq) * 0.55 + pair_boost;
+                        let p1 = apply_casing(e1.display.as_str(), initial_shifted, all_caps, alloc);
+                        let p2 = if all_caps {
+                            let mut s2 = e2.display.clone();
+                            s2.make_ascii_uppercase();
+                            s2
+                        } else {
+                            e2.display.clone()
+                        };
+                        let joined = format!(alloc, "{} {}", p1.as_str(), p2.as_str());
+                        upsert_candidate(&mut scored, joined, sc, true);
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort scored descending
+    let mut s_i: usize = 1;
+    while s_i < scored.len() {
+        let mut s_j = s_i;
+        while s_j > 0 && scored[s_j].score > scored[s_j - 1].score {
+            scored.swap(s_j, s_j - 1);
+            s_j -= 1;
+        }
+        s_i += 1;
+    }
+
+    // Build top-3 suggestion bar output
+    let mut out: Vec<Candidate> = Vec::with_capacity(3, alloc);
+    if raw_is_known_clean {
+        let mut pos_opt: Option<usize> = None;
+        for i in 0..scored.len() {
+            if alpha_lower_eq(scored[i].text.as_str(), raw_lower.as_str()) {
+                pos_opt = Some(i);
+                break;
+            }
+        }
+        if let Some(pos) = pos_opt {
+            let item = scored.remove(pos);
+            let is_lit = item.text.as_str() == raw_typed;
+            out.push(Candidate {
+                text: item.text,
+                score: item.score + 2.0,
+                is_literal: is_lit,
+                auto_commit_eligible: item.auto_ok && !is_lit,
+            });
+        }
+    }
+
+    let oov_baseline = if raw_is_known_clean { literal_spatial } else { literal_spatial - 6.8 };
+
+    for i in 0..scored.len() {
+        if out.len() >= 3 { break; }
+        let item = &scored[i];
+        let mut dup = false;
+        for k in 0..out.len() {
+            if out[k].text.as_str() == item.text.as_str() { dup = true; break; }
+        }
+        if dup { continue; }
+        let is_lit = item.text.as_str() == raw_typed;
+        let auto_ok = item.auto_ok && !is_lit && !raw_is_known_clean && item.score > oov_baseline;
+        out.push(Candidate {
+            text: item.text.clone(),
+            score: item.score,
+            is_literal: is_lit,
+            auto_commit_eligible: auto_ok,
+        });
+    }
+
+    // Always include literal typed word so user can tap/long-press `“word”`
+    let mut has_lit = false;
+    for i in 0..out.len() {
+        if out[i].text.as_str().eq_ignore_ascii_case(raw_typed) {
+            has_lit = true;
+            break;
+        }
+    }
+    if !has_lit {
+        if out.len() >= 3 {
+            let _ = out.pop();
+        }
+        out.push(Candidate {
+            text: String::from(raw_typed, alloc),
+            score: oov_baseline,
+            is_literal: true,
+            auto_commit_eligible: false,
+        });
+    }
+
+    // Semantic slot-3 emoji hint if spare slot exists
+    if out.len() < 3 {
+        let top_low = if !out.is_empty() {
+            out[0].text.as_str().to_ascii_lowercase(alloc)
+        } else {
+            raw_lower.clone()
+        };
+        if let Some(emo) = lexicon.lookup_word_emoji_hint(top_low.as_str()) {
+            out.push(Candidate {
+                text: String::from(emo, alloc),
+                score: -10.0,
+                is_literal: false,
+                auto_commit_eligible: false,
+            });
+        }
+    }
+
+    out
+}
