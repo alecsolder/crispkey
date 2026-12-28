@@ -100,7 +100,7 @@ final class KeyboardViewController: UIInputViewController {
         syncUserPreferences()
         loadDictionaryPrefs()
         loadTelemetryQueue()
-        reloadLayoutFromRust()
+        reloadLayoutFromEngine()
         refreshHapticGenerators()
         NotificationCenter.default.addObserver(
             self,
@@ -131,7 +131,7 @@ final class KeyboardViewController: UIInputViewController {
         updateAdaptiveHeight()
         engine.syncContext(textDocumentProxy.documentContextBeforeInput)
         updateThemeAppearance()
-        reloadLayoutFromRust()
+        reloadLayoutFromEngine()
     }
 
     private func refreshHapticGenerators() {
@@ -372,7 +372,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         lastEngineActiveWord = ""
         engine.syncContext(textDocumentProxy.documentContextBeforeInput)
-        reloadLayoutFromRust()
+        reloadLayoutFromEngine()
         updateCandidateBar(candidates: [], autoIndex: -1)
     }
 
@@ -1098,7 +1098,7 @@ final class KeyboardViewController: UIInputViewController {
         updateThemeAppearance()
     }
 
-    private func reloadLayoutFromRust() {
+    private func reloadLayoutFromEngine() {
         guard let snap = engine.exportLayout() else { return }
         self.currentLayout = snap
         let rkt = textDocumentProxy.returnKeyType ?? .default
@@ -1131,7 +1131,7 @@ final class KeyboardViewController: UIInputViewController {
             textDocumentProxy.adjustTextPosition(byCharacterOffset: payload.cursor_delta)
         }
         if payload.layout_changed {
-            reloadLayoutFromRust()
+            reloadLayoutFromEngine()
         }
         lastEngineActiveWord = payload.active_word
         updateCandidateBar(candidates: payload.candidates, autoIndex: payload.auto_index, activeWord: payload.active_word)
