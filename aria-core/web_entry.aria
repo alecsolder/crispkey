@@ -1,0 +1,128 @@
+//! Browser ES2022 JS entry point for CrispKey Typing Lab (`aria build --target js`).
+//! Exposes the EXACT same `CrispEngine` that runs on iPhone, with zero JS hand-porting or drift.
+
+use crispkey_core::CrispEngine;
+use std::web;
+
+#[cfg(target_arch = "js")]
+extern "js" type EngineSlot;
+
+#[cfg(target_arch = "js")]
+impl EngineSlot {
+    extern "js" fn new() -> EngineSlot = "({ v: undefined })";
+    extern "js" fn is_some(&self) -> bool = "($0.v !== undefined)";
+    extern "js" fn set(&self, value: CrispEngine) = "($0.v = $1)";
+    extern "js" fn with_mut<R>(&self, f: &fn(&mut CrispEngine) -> R) -> R = "$1($0.v)";
+}
+
+#[cfg(target_arch = "js")]
+const ENGINE: EngineSlot = EngineSlot::new();
+
+#[cfg(target_arch = "js")]
+fn ensure_engine() {
+    if !ENGINE.is_some() {
+        ENGINE.set(CrispEngine::new(web::heap()));
+    }
+}
+
+#[cfg(target_arch = "js")]
+#[export(js)]
+pub fn crisp_web_init() -> String {
+    ensure_engine();
+    ENGINE.with_mut(|eng: &mut CrispEngine| -> String {
+        String::from(eng.export_layout_json(), web::heap())
+    })
+}
+
+#[cfg(target_arch = "js")]
+#[export(js)]
+pub fn crisp_web_word_count() -> usize {
+    ensure_engine();
+    ENGINE.with_mut(|eng: &mut CrispEngine| -> usize { eng.word_count() })
+}
+
+#[cfg(target_arch = "js")]
+#[export(js)]
+pub fn crisp_web_sync_context(before_cursor: &str) {
+    ensure_engine();
+    let copy = String::from(before_cursor, web::heap());
+    ENGINE.with_mut(|eng: &mut CrispEngine| {
+        eng.sync_context(copy.as_str());
+    });
+}
+
+#[cfg(target_arch = "js")]
+#[export(js)]
+pub fn crisp_web_on_tap(x: f64, y: f64, drift: f64, timestamp_ms: f64, is_long_press: bool) -> String {
+    ensure_engine();
+    ENGINE.with_mut(|eng: &mut CrispEngine| -> String {
+        let out = eng.on_tap(x as f32, y as f32, drift as f32, timestamp_ms as u64, is_long_press);
+        String::from(out, web::heap())
+    })
+}
+
+#[cfg(target_arch = "js")]
+#[export(js)]
+pub fn crisp_web_accept_candidate(slot: usize) -> String {
+    ensure_engine();
+    ENGINE.with_mut(|eng: &mut CrispEngine| -> String {
+        let out = eng.accept_candidate(slot);
+        String::from(out, web::heap())
+    })
+}
+
+#[cfg(target_arch = "js")]
+#[export(js)]
+pub fn crisp_web_cycle_last_word() -> String {
+    ensure_engine();
+    ENGINE.with_mut(|eng: &mut CrispEngine| -> String {
+        let out = eng.cycle_last_word();
+        String::from(out, web::heap())
+    })
+}
+
+#[cfg(target_arch = "js")]
+#[export(js)]
+pub fn crisp_web_set_research_flags(elliptical: bool, dynamic_targets: bool, retroactive_beam: bool) {
+    ensure_engine();
+    ENGINE.with_mut(|eng: &mut CrispEngine| {
+        eng.set_research_flags(elliptical, dynamic_targets, retroactive_beam);
+    });
+}
+
+#[cfg(target_arch = "js")]
+#[export(js)]
+pub fn crisp_web_export_layout_json() -> String {
+    ensure_engine();
+    ENGINE.with_mut(|eng: &mut CrispEngine| -> String {
+        String::from(eng.export_layout_json(), web::heap())
+    })
+}
+
+#[cfg(target_arch = "js")]
+#[export(js)]
+pub fn crisp_web_export_calibration_json() -> String {
+    ensure_engine();
+    ENGINE.with_mut(|eng: &mut CrispEngine| -> String {
+        String::from(eng.export_calibration_json(), web::heap())
+    })
+}
+
+#[cfg(target_arch = "js")]
+#[export(js)]
+pub fn crisp_web_reset_calibration() {
+    ensure_engine();
+    ENGINE.with_mut(|eng: &mut CrispEngine| {
+        eng.reset_calibration();
+    });
+}
+
+#[cfg(target_arch = "js")]
+#[export(js)]
+pub fn crisp_web_learn_word(word: &str) {
+    ensure_engine();
+    let copy = String::from(word, web::heap());
+    ENGINE.with_mut(|eng: &mut CrispEngine| {
+        eng.learn_word(copy.as_str());
+    });
+}

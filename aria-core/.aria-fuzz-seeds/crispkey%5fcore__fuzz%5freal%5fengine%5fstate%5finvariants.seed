@@ -1,0 +1,4 @@
+target=crispkey_core::fuzz_real_engine_state_invariants
+seed=5871781006564002453
+tape=00000000000049840000000000000060
+fuzz=true

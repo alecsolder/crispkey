@@ -10,6 +10,7 @@ use lexicon::Lexicon;
 use personal_lm::PersonalLM;
 use swipe::decode_swipe;
 
+#[cfg(not(target_arch = "js"))]
 #[repr(C)]
 pub struct CrispBytes {
     pub ptr: Ptr<u8>,
@@ -383,10 +384,18 @@ fn last_n_chars_slice(s: &str, n: usize, alloc: Alloc) -> String {
 
 impl CrispEngine {
     pub fn new(alloc: Alloc) -> CrispEngine {
+        CrispEngine::with_lexicon(Lexicon::new(alloc), alloc)
+    }
+
+    pub fn new_for_fuzz(alloc: Alloc) -> CrispEngine {
+        CrispEngine::with_lexicon(Lexicon::new_minimal(alloc), alloc)
+    }
+
+    fn with_lexicon(lexicon: Lexicon, alloc: Alloc) -> CrispEngine {
         let mut eng = CrispEngine {
             alloc,
             layout: KeyboardLayout::new(alloc),
-            lexicon: Lexicon::new(alloc),
+            lexicon,
             personal_lm: PersonalLM::new(alloc),
             calibrator: ThumbCalibrator::new(),
             shift: ShiftState::Lower,
@@ -475,6 +484,11 @@ impl CrispEngine {
 
     pub fn export_calibration_tsv(&mut self) -> &str {
         self.last_json_response = self.calibrator.export_tsv(self.alloc);
+        self.last_json_response.as_str()
+    }
+
+    pub fn export_calibration_json(&mut self) -> &str {
+        self.last_json_response = self.calibrator.export_json(self.alloc);
         self.last_json_response.as_str()
     }
 
@@ -664,6 +678,7 @@ impl CrispEngine {
             had_leading_space: needs_leading_space,
         });
         self.last_autocorrect_undo = None;
+        self.prev_beam = None;
         self.showing_next_word_preds = false;
         self.candidates = swipe_cands;
 
@@ -1107,6 +1122,7 @@ impl CrispEngine {
 
     pub fn accept_candidate(&mut self, slot_index: usize) -> &str {
         let mut res = self.empty_action();
+        self.prev_beam = None;
         if slot_index >= self.candidates.len() {
             return self.write_action_json(res);
         }
@@ -1544,10 +1560,15 @@ impl CrispEngine {
             if beam_hyps.len() >= 3 {
                 break;
             }
+            let ct = self.candidates[ci].text.as_str();
             if !self.candidates[ci].is_literal
-                && !vec_hyps_contains(&beam_hyps, self.candidates[ci].text.as_str())
+                && !str_contains_space(ct)
+                && !vec_hyps_contains(&beam_hyps, ct)
             {
-                beam_hyps.push((self.candidates[ci].text.clone(), self.candidates[ci].score));
+                let h_alpha = alpha_lower_only(ct, self.alloc);
+                if !h_alpha.is_empty() && self.lexicon.exact_word_id(h_alpha.as_str()).is_some() {
+                    beam_hyps.push((self.candidates[ci].text.clone(), self.candidates[ci].score));
+                }
             }
         }
         if delim == ' ' && !str_contains_space(final_word.as_str()) {
@@ -1610,6 +1631,7 @@ impl CrispEngine {
 
     pub fn cycle_last_word(&mut self) -> &str {
         let mut res = self.empty_action();
+        self.prev_beam = None;
 
         if !self.active_raw.is_empty() {
             for ci in 0..self.candidates.len() {
@@ -1797,6 +1819,7 @@ impl CrispEngine {
         self.last_json_response.as_str()
     }
 
+    #[cfg(not(target_arch = "js"))]
     fn last_bytes(&self) -> CrispBytes {
         let b = self.last_json_response.as_bytes();
         CrispBytes {
@@ -1806,6 +1829,7 @@ impl CrispEngine {
     }
 }
 
+#[cfg(not(target_arch = "js"))]
 fn empty_bytes() -> CrispBytes {
     CrispBytes {
         ptr: null_ptr::<u8>(),
@@ -1813,6 +1837,7 @@ fn empty_bytes() -> CrispBytes {
     }
 }
 
+#[cfg(not(target_arch = "js"))]
 unsafe fn bytes_to_str(ptr: Ptr<u8>, len: usize) -> Option<&str> {
     if ptr.is_null() || len == 0 {
         return Some("");
@@ -1828,6 +1853,7 @@ unsafe fn bytes_to_str(ptr: Ptr<u8>, len: usize) -> Option<&str> {
 // C-ABI FFI Exports (auto-bindgen'd to `aria-core/include/crispkey.h`)
 // ============================================================================
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_create")]
 pub fn crispkey_create() -> Ptr<CrispEngine> {
     let heap = std::ffi::heap();
@@ -1842,6 +1868,7 @@ pub fn crispkey_create() -> Ptr<CrispEngine> {
     p
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_destroy")]
 pub unsafe fn crispkey_destroy(engine: Ptr<CrispEngine>) {
     if engine.is_null() {
@@ -1855,6 +1882,7 @@ pub unsafe fn crispkey_destroy(engine: Ptr<CrispEngine>) {
     );
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_on_tap")]
 pub unsafe fn crispkey_on_tap(
     engine: Ptr<CrispEngine>,
@@ -1872,6 +1900,7 @@ pub unsafe fn crispkey_on_tap(
     eng.last_bytes()
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_on_swipe")]
 pub unsafe fn crispkey_on_swipe(
     engine: Ptr<CrispEngine>,
@@ -1894,6 +1923,7 @@ pub unsafe fn crispkey_on_swipe(
     eng.last_bytes()
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_accept_candidate")]
 pub unsafe fn crispkey_accept_candidate(engine: Ptr<CrispEngine>, slot_index: usize) -> CrispBytes {
     if engine.is_null() {
@@ -1904,6 +1934,7 @@ pub unsafe fn crispkey_accept_candidate(engine: Ptr<CrispEngine>, slot_index: us
     eng.last_bytes()
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_cycle_last_word")]
 pub unsafe fn crispkey_cycle_last_word(engine: Ptr<CrispEngine>) -> CrispBytes {
     if engine.is_null() {
@@ -1914,6 +1945,7 @@ pub unsafe fn crispkey_cycle_last_word(engine: Ptr<CrispEngine>) -> CrispBytes {
     eng.last_bytes()
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_on_backspace_scrub")]
 pub unsafe fn crispkey_on_backspace_scrub(engine: Ptr<CrispEngine>, delta_x_norm: f32) -> CrispBytes {
     if engine.is_null() {
@@ -1924,6 +1956,7 @@ pub unsafe fn crispkey_on_backspace_scrub(engine: Ptr<CrispEngine>, delta_x_norm
     eng.last_bytes()
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_on_spacebar_trackpad")]
 pub unsafe fn crispkey_on_spacebar_trackpad(engine: Ptr<CrispEngine>, delta_x_norm: f32) -> i32 {
     if engine.is_null() {
@@ -1933,6 +1966,7 @@ pub unsafe fn crispkey_on_spacebar_trackpad(engine: Ptr<CrispEngine>, delta_x_no
     eng.on_spacebar_trackpad(delta_x_norm)
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_sync_context")]
 pub unsafe fn crispkey_sync_context(engine: Ptr<CrispEngine>, ptr: Ptr<u8>, len: usize) {
     if engine.is_null() {
@@ -1944,6 +1978,7 @@ pub unsafe fn crispkey_sync_context(engine: Ptr<CrispEngine>, ptr: Ptr<u8>, len:
     }
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_export_layout_json")]
 pub unsafe fn crispkey_export_layout_json(engine: Ptr<CrispEngine>) -> CrispBytes {
     if engine.is_null() {
@@ -1954,6 +1989,7 @@ pub unsafe fn crispkey_export_layout_json(engine: Ptr<CrispEngine>) -> CrispByte
     eng.last_bytes()
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_set_autocorrect")]
 pub unsafe fn crispkey_set_autocorrect(engine: Ptr<CrispEngine>, enabled: bool) {
     if engine.is_null() {
@@ -1963,6 +1999,7 @@ pub unsafe fn crispkey_set_autocorrect(engine: Ptr<CrispEngine>, enabled: bool) 
     eng.set_autocorrect(enabled);
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_set_swipe_enabled")]
 pub unsafe fn crispkey_set_swipe_enabled(engine: Ptr<CrispEngine>, enabled: bool) {
     if engine.is_null() {
@@ -1972,6 +2009,7 @@ pub unsafe fn crispkey_set_swipe_enabled(engine: Ptr<CrispEngine>, enabled: bool
     eng.set_swipe_enabled(enabled);
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_set_research_flags")]
 pub unsafe fn crispkey_set_research_flags(
     engine: Ptr<CrispEngine>,
@@ -1986,6 +2024,7 @@ pub unsafe fn crispkey_set_research_flags(
     eng.set_research_flags(elliptical, dynamic_targets, retroactive_beam);
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_learn_word")]
 pub unsafe fn crispkey_learn_word(engine: Ptr<CrispEngine>, ptr: Ptr<u8>, len: usize) {
     if engine.is_null() {
@@ -1997,6 +2036,7 @@ pub unsafe fn crispkey_learn_word(engine: Ptr<CrispEngine>, ptr: Ptr<u8>, len: u
     }
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_remove_word")]
 pub unsafe fn crispkey_remove_word(engine: Ptr<CrispEngine>, ptr: Ptr<u8>, len: usize) {
     if engine.is_null() {
@@ -2008,6 +2048,7 @@ pub unsafe fn crispkey_remove_word(engine: Ptr<CrispEngine>, ptr: Ptr<u8>, len: 
     }
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_export_user_lm")]
 pub unsafe fn crispkey_export_user_lm(engine: Ptr<CrispEngine>) -> CrispBytes {
     if engine.is_null() {
@@ -2018,6 +2059,7 @@ pub unsafe fn crispkey_export_user_lm(engine: Ptr<CrispEngine>) -> CrispBytes {
     eng.last_bytes()
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_import_user_lm")]
 pub unsafe fn crispkey_import_user_lm(engine: Ptr<CrispEngine>, ptr: Ptr<u8>, len: usize) {
     if engine.is_null() {
@@ -2029,6 +2071,7 @@ pub unsafe fn crispkey_import_user_lm(engine: Ptr<CrispEngine>, ptr: Ptr<u8>, le
     }
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_export_calibration_tsv")]
 pub unsafe fn crispkey_export_calibration_tsv(engine: Ptr<CrispEngine>) -> CrispBytes {
     if engine.is_null() {
@@ -2039,6 +2082,7 @@ pub unsafe fn crispkey_export_calibration_tsv(engine: Ptr<CrispEngine>) -> Crisp
     eng.last_bytes()
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_import_calibration_tsv")]
 pub unsafe fn crispkey_import_calibration_tsv(engine: Ptr<CrispEngine>, ptr: Ptr<u8>, len: usize) {
     if engine.is_null() {
@@ -2050,6 +2094,7 @@ pub unsafe fn crispkey_import_calibration_tsv(engine: Ptr<CrispEngine>, ptr: Ptr
     }
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_reset_calibration")]
 pub unsafe fn crispkey_reset_calibration(engine: Ptr<CrispEngine>) {
     if engine.is_null() {
@@ -2059,6 +2104,7 @@ pub unsafe fn crispkey_reset_calibration(engine: Ptr<CrispEngine>) {
     eng.reset_calibration();
 }
 
+#[cfg(not(target_arch = "js"))]
 #[export(c, "crispkey_word_count")]
 pub unsafe fn crispkey_word_count(engine: Ptr<CrispEngine>) -> usize {
     if engine.is_null() {
@@ -2070,6 +2116,16 @@ pub unsafe fn crispkey_word_count(engine: Ptr<CrispEngine>) -> usize {
 // ============================================================================
 // Tests (run via `aria test`)
 // ============================================================================
+
+#[cfg(not(target_arch = "js"))]
+fn test_heap() -> Alloc {
+    std::ffi::heap()
+}
+
+#[cfg(target_arch = "js")]
+fn test_heap() -> Alloc {
+    std::web::heap()
+}
 
 fn tap_char(eng: &mut CrispEngine, ch: char, ts: u64) {
     let xy = eng.layout.key_center_for_char(ch).expect("char key missing");
@@ -2090,7 +2146,7 @@ fn tap_backspace(eng: &mut CrispEngine, ts: u64) -> String {
 
 #[test]
 fn test_lexicon_loads_and_exact_words_dont_corrupt() {
-    let mut eng = CrispEngine::new(std::ffi::heap());
+    let mut eng = CrispEngine::new(test_heap());
     assert!(eng.word_count() > 25000);
 
     // Regression: `fill` must NOT be autocorrected to `I'll`!
@@ -2112,7 +2168,7 @@ fn test_lexicon_loads_and_exact_words_dont_corrupt() {
 
 #[test]
 fn test_autocorrect_typo_and_undo() {
-    let mut eng = CrispEngine::new(std::ffi::heap());
+    let mut eng = CrispEngine::new(test_heap());
     // Type `teh` -> autocorrects to `the `
     tap_char(&mut eng, 't', 100);
     tap_char(&mut eng, 'e', 200);
@@ -2127,7 +2183,7 @@ fn test_autocorrect_typo_and_undo() {
 
 #[test]
 fn test_retroactive_confusable_and_no_oov_revert() {
-    let mut eng = CrispEngine::new(std::ffi::heap());
+    let mut eng = CrispEngine::new(test_heap());
     // `were ` + `going ` -> retroactively fixes `were` to `we're`!
     tap_char(&mut eng, 'w', 100);
     tap_char(&mut eng, 'e', 200);
@@ -2162,7 +2218,7 @@ fn test_retroactive_confusable_and_no_oov_revert() {
 
 #[test]
 fn test_smart_punctuation_and_utf8_reattach() {
-    let mut eng = CrispEngine::new(std::ffi::heap());
+    let mut eng = CrispEngine::new(test_heap());
     eng.sync_context("hello ");
     // Switch to symbols and tap `.` -> deletes trailing space and attaches `.`
     let _ = eng.on_tap(0.09, 0.88, 0.0, 100, false); // 123
@@ -2178,7 +2234,7 @@ fn test_smart_punctuation_and_utf8_reattach() {
 
 #[test]
 fn test_explicit_learn_and_remove_word() {
-    let mut eng = CrispEngine::new(std::ffi::heap());
+    let mut eng = CrispEngine::new(test_heap());
     assert!(eng.lexicon.exact_word_id("crispkeyz").is_none());
     eng.learn_word("crispkeyz");
     assert!(eng.lexicon.exact_word_id("crispkeyz").is_some());
@@ -2188,7 +2244,7 @@ fn test_explicit_learn_and_remove_word() {
 
 #[test]
 fn test_cycle_last_word_survives_sync_context_and_inline_emoji() {
-    let mut eng = CrispEngine::new(std::ffi::heap());
+    let mut eng = CrispEngine::new(test_heap());
     // Type `teh ` -> `the `, then cycle with `↻` even after sync_context echoes!
     tap_char(&mut eng, 't', 100);
     tap_char(&mut eng, 'e', 200);
@@ -2219,7 +2275,7 @@ fn test_cycle_last_word_survives_sync_context_and_inline_emoji() {
 
 #[test]
 fn test_swipe_and_layout_json() {
-    let mut eng = CrispEngine::new(std::ffi::heap());
+    let mut eng = CrispEngine::new(test_heap());
     let layout_json = eng.export_layout_json();
     assert!(layout_json.contains("\"keys\":["));
     assert!(layout_json.contains("\"kind\":\"space\""));
@@ -2238,4 +2294,98 @@ fn test_swipe_and_layout_json() {
     let sw = eng.on_swipe(&pts, 500);
     assert!(sw.contains("\"swiped\":true"));
     assert!(sw.contains("\"insert\":\"the\""));
+}
+
+#[test]
+fn fuzz_tap_coordinates_never_panic(x: f32, y: f32, drift: f32, long_press: bool) {
+    let mut eng = CrispEngine::new_for_fuzz(test_heap());
+    let json = eng.on_tap(x, y, drift, 1000, long_press);
+    assert!(json.starts_with("{"));
+    assert!(json.ends_with("}"));
+}
+
+#[test]
+fn fuzz_sync_context_and_backspace_utf8_safe(seed: u8, ops: u8) {
+    let mut eng = CrispEngine::new_for_fuzz(test_heap());
+    let samples: [&static str; 6] = [
+        "",
+        "hello ",
+        "🦀 rust",
+        "gotta ditch the emojis for ynab ",
+        "we're going ",
+        "🔥🎉👍 test",
+    ];
+    let idx = (seed as usize) % samples.len();
+    eng.sync_context(samples[idx]);
+
+    let n = ((ops as usize) % 12) + 1;
+    let mut step: usize = 0;
+    let mut s: u32 = (seed as u32) * 1664525 + 1013904223;
+    while step < n {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        let choice = (s >> 24) % 5;
+        let ts = 1000 + (step as u64) * 110;
+        if choice == 0 {
+            let fx = (((s >> 8) & 0xFF) as f32) / 255.0;
+            let fy = (((s >> 16) & 0xFF) as f32) / 255.0;
+            let out = eng.on_tap(fx, fy, 0.02, ts, false);
+            assert!(out.starts_with("{"));
+        } else if choice == 1 {
+            let out = eng.on_tap(0.5, 0.88, 0.0, ts, false);
+            assert!(out.starts_with("{"));
+        } else if choice == 2 {
+            let out = eng.on_tap(0.94, 0.62, 0.0, ts, false);
+            assert!(out.starts_with("{"));
+        } else if choice == 3 {
+            let out = eng.cycle_last_word();
+            assert!(out.starts_with("{"));
+        } else {
+            let out = eng.on_backspace_scrub(-0.25);
+            assert!(out.starts_with("{"));
+        }
+        step += 1;
+    }
+}
+
+#[test]
+fn fuzz_real_engine_state_invariants(seed: u16, steps: u8) {
+    let mut eng = CrispEngine::new_for_fuzz(test_heap());
+    let n = ((steps as usize) % 14) + 1;
+    let mut s: u32 = (seed as u32).wrapping_mul(1664525).wrapping_add(1013904223);
+    let mut i: usize = 0;
+    while i < n {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        let op = (s >> 24) % 7;
+        let ts = 1000 + (i as u64) * 95;
+        if op == 0 || op == 1 {
+            let fx = (((s >> 8) & 0xFF) as f32) / 255.0;
+            let fy = (((s >> 16) & 0xFF) as f32) / 255.0;
+            let _ = eng.on_tap(fx, fy, 0.01, ts, false);
+        } else if op == 2 {
+            let _ = eng.on_tap(0.5, 0.88, 0.0, ts, false);
+            // Every saved prev_beam alternative hypothesis (after index 0) must be a dictionary word
+            if let Some(pb) = &eng.prev_beam {
+                for hi in 1..pb.hypotheses.len() {
+                    let h_alpha = alpha_lower_only(pb.hypotheses[hi].0.as_str(), eng.alloc);
+                    assert!(eng.lexicon.exact_word_id(h_alpha.as_str()).is_some());
+                }
+            }
+        } else if op == 3 {
+            let _ = eng.on_tap(0.94, 0.62, 0.0, ts, false);
+            // Build 36 invariant: Backspace MUST ALWAYS clear prev_beam!
+            assert!(eng.prev_beam.is_none());
+        } else if op == 4 {
+            let _ = eng.cycle_last_word();
+            assert!(eng.prev_beam.is_none());
+        } else if op == 5 {
+            eng.sync_context("🦀 we're going ");
+            assert!(eng.prev_beam.is_none());
+        } else {
+            let _ = eng.on_backspace_scrub(-0.22);
+            assert!(eng.prev_beam.is_none());
+        }
+        // Core invariant: active_raw always matches the suffix of context_tail
+        assert!(eng.context_tail.as_str().ends_with(eng.active_raw.as_str()));
+        i += 1;
+    }
 }

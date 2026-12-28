@@ -59,6 +59,30 @@ fn default_display(raw: &str) -> Option<&static str> {
 }
 
 impl Lexicon {
+    /// Fast ~30-word lexicon for high-throughput property/fuzz testing (`aria test --fuzz`).
+    pub fn new_minimal(alloc: Alloc) -> Lexicon {
+        let mut buckets: Vec<Vec<u32>> = Vec::with_capacity(26 * 26, alloc);
+        for _ in 0..(26 * 26) {
+            buckets.push(Vec::new(alloc));
+        }
+        let mut lex = Lexicon {
+            nodes: Vec::with_capacity(128, alloc),
+            edge_pool: Vec::with_capacity(256, alloc),
+            words: Vec::with_capacity(64, alloc),
+            swipe_buckets: buckets,
+            alloc,
+        };
+        lex.nodes.push(TrieNode::empty());
+        let mut rank: usize = 0;
+        lex.add_word_list(
+            "the and you that for with this have from they will what there their were going hello fill font emojis rust test good fine its your more than then",
+            0.0,
+            &mut rank,
+        );
+        lex.compact_edges();
+        lex
+    }
+
     pub fn new(alloc: Alloc) -> Lexicon {
         let mut buckets: Vec<Vec<u32>> = Vec::with_capacity(26 * 26, alloc);
         for _ in 0..(26 * 26) {

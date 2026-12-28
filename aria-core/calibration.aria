@@ -288,6 +288,29 @@ impl ThumbCalibrator {
         pm.count = pm.count.saturating_add(1);
     }
 
+    pub fn export_json(&self, alloc: Alloc) -> String {
+        let p = self.current_posture.idx();
+        let mut s = String::with_capacity(2048, alloc);
+        s.push_str("{\"posture\":\"");
+        s.push_str(self.current_posture.short_name());
+        s.push_str("\",\"keys\":[");
+        for i in 0..26 {
+            if i > 0 {
+                s.push(',');
+            }
+            let km = self.key_models[p][i];
+            let ch = char::from_u32(97 + i as u32).unwrap_or('a');
+            let row = format!(
+                alloc,
+                "{{\"k\":\"{}\",\"dx\":{},\"dy\":{},\"vx\":{},\"vy\":{},\"cxy\":{},\"n\":{}}}",
+                ch, km.dx, km.dy, km.var_x, km.var_y, km.cov_xy, km.count
+            );
+            s.push_str(row.as_str());
+        }
+        s.push_str("]}");
+        s
+    }
+
     pub fn export_tsv(&self, alloc: Alloc) -> String {
         let mut s = String::with_capacity(512, alloc);
         for i in 0..26 {

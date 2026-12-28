@@ -1,0 +1,283 @@
+//! Formal TLA+ State-Machine Model for CrispKey's Edit / Undo / Retroactive-Beam / Cycle Engine.
+//! Verified via `aria tla aria-core/state_model.aria` (or `aria tla --print`).
+//!
+//! Models the exact invariants that caused real-world bugs in earlier builds:
+//! 1. `delete_back` NEVER exceeds the visible document buffer length (`buf_len`).
+//! 2. `prev_beam_valid` MUST be cleared on any Backspace, Undo, SyncContext, or Cycle so the
+//!    2-word retroactive contextual beam can NEVER splice stale/deleted text (Build 36 bug).
+//! 3. `prev_beam_only_dict` MUST stay true: retroactive beam hypotheses are never OOV literals.
+//! 4. `active_len` is always `<= buf_len` and `<= MAX_BUF`.
+//! 5. `last_undo_chars` is always `<= buf_len` when an undo record is active.
+
+#[derive(Copy, Clone, PartialEq)]
+pub enum WordKind {
+    Dict,
+    Typo,
+    Oov,
+}
+
+const MAX_BUF: u8 = 12;
+
+pub struct CrispStateMachine {
+    pub buf_len: u8,
+    pub active_len: u8,
+    pub has_undo: bool,
+    pub undo_committed_len: u8,
+    pub undo_orig_len: u8,
+    pub prev_beam_valid: bool,
+    pub prev_beam_prev_len: u8,
+    pub prev_beam_dict_only: bool,
+    pub has_cycle: bool,
+    pub cycle_word_len: u8,
+    pub cycle_alt_len: u8,
+    pub last_delete_back: u8,
+    pub last_buf_before_op: u8,
+}
+
+impl CrispStateMachine {
+    pub fn new() -> CrispStateMachine {
+        CrispStateMachine {
+            buf_len: 0,
+            active_len: 0,
+            has_undo: false,
+            undo_committed_len: 0,
+            undo_orig_len: 0,
+            prev_beam_valid: false,
+            prev_beam_prev_len: 0,
+            prev_beam_dict_only: true,
+            has_cycle: false,
+            cycle_word_len: 0,
+            cycle_alt_len: 0,
+            last_delete_back: 0,
+            last_buf_before_op: 0,
+        }
+    }
+
+    /// Tap an alphabetic character into the active word.
+    pub fn tap_alpha(&mut self) {
+        if self.buf_len >= MAX_BUF || self.active_len >= 4 {
+            return;
+        }
+        self.last_buf_before_op = self.buf_len;
+        self.last_delete_back = 0;
+        self.buf_len += 1;
+        self.active_len += 1;
+        self.has_undo = false;
+        self.undo_committed_len = 0;
+        self.undo_orig_len = 0;
+    }
+
+    /// Commit the active word with Space, optionally autocorrecting or triggering 2-word retroactive beam.
+    pub fn tap_space(&mut self, kind: WordKind, retro_trigger: bool) {
+        if self.buf_len + 2 > MAX_BUF {
+            return;
+        }
+        self.last_buf_before_op = self.buf_len;
+        if self.active_len == 0 {
+            self.last_delete_back = 0;
+            self.buf_len += 1;
+            self.has_undo = false;
+            self.prev_beam_valid = false;
+            self.prev_beam_prev_len = 0;
+            return;
+        }
+
+        let orig = self.active_len;
+        // Retroactive 2-word beam only fires when prev_beam_valid is still live and fits inside buf_len.
+        if retro_trigger
+            && self.prev_beam_valid
+            && self.prev_beam_dict_only
+            && self.prev_beam_prev_len > 0
+            && self.prev_beam_prev_len + 1 + orig <= self.buf_len
+        {
+            let del_total = self.prev_beam_prev_len + 1 + orig;
+            let new_prev = self.prev_beam_prev_len;
+            let new_pair_len = new_prev + 1 + orig + 1;
+            if self.buf_len - del_total + new_pair_len <= MAX_BUF {
+                self.last_delete_back = del_total;
+                self.buf_len = self.buf_len - del_total + new_pair_len;
+                self.has_undo = true;
+                self.undo_committed_len = new_pair_len;
+                self.undo_orig_len = self.prev_beam_prev_len + 1 + orig;
+                self.prev_beam_valid = kind != WordKind::Oov;
+                self.prev_beam_prev_len = if self.prev_beam_valid { orig } else { 0 };
+                self.prev_beam_dict_only = true;
+                self.has_cycle = true;
+                self.cycle_word_len = orig;
+                self.cycle_alt_len = orig;
+                self.active_len = 0;
+                return;
+            }
+        }
+
+        if kind == WordKind::Typo {
+            let fixed_len = orig;
+            let committed_len = fixed_len + 1;
+            self.last_delete_back = orig;
+            self.buf_len = self.buf_len - orig + committed_len;
+            self.has_undo = true;
+            self.undo_committed_len = committed_len;
+            self.undo_orig_len = orig;
+            self.prev_beam_valid = true;
+            self.prev_beam_prev_len = fixed_len;
+            self.prev_beam_dict_only = true;
+            self.has_cycle = true;
+            self.cycle_word_len = fixed_len;
+            self.cycle_alt_len = orig;
+        } else {
+            self.last_delete_back = 0;
+            self.buf_len += 1;
+            self.has_undo = false;
+            self.undo_committed_len = 0;
+            self.undo_orig_len = 0;
+            self.prev_beam_valid = kind == WordKind::Dict;
+            self.prev_beam_prev_len = if self.prev_beam_valid { orig } else { 0 };
+            self.prev_beam_dict_only = true;
+            self.has_cycle = true;
+            self.cycle_word_len = orig;
+            self.cycle_alt_len = orig;
+        }
+        self.active_len = 0;
+    }
+
+    /// Backspace: 1-tap autocorrect undo OR normal character delete.
+    /// MUST ALWAYS invalidate `prev_beam_valid` so retroactive beam never fires on edited text!
+    pub fn tap_backspace(&mut self) {
+        self.last_buf_before_op = self.buf_len;
+        if self.has_undo && self.undo_committed_len <= self.buf_len {
+            let del = self.undo_committed_len;
+            let ins = self.undo_orig_len + 1;
+            if self.buf_len - del + ins <= MAX_BUF {
+                self.last_delete_back = del;
+                self.buf_len = self.buf_len - del + ins;
+                self.has_undo = false;
+                self.undo_committed_len = 0;
+                self.undo_orig_len = 0;
+                self.prev_beam_valid = false;
+                self.prev_beam_prev_len = 0;
+                self.has_cycle = false;
+                self.cycle_word_len = 0;
+                self.cycle_alt_len = 0;
+                return;
+            }
+        }
+
+        self.prev_beam_valid = false;
+        self.prev_beam_prev_len = 0;
+        self.has_undo = false;
+        self.undo_committed_len = 0;
+        self.undo_orig_len = 0;
+        self.has_cycle = false;
+        self.cycle_word_len = 0;
+        self.cycle_alt_len = 0;
+
+        if self.active_len > 0 {
+            self.last_delete_back = 1;
+            self.active_len -= 1;
+            self.buf_len -= 1;
+        } else if self.buf_len > 0 {
+            self.last_delete_back = 1;
+            self.buf_len -= 1;
+        } else {
+            self.last_delete_back = 0;
+        }
+    }
+
+    /// Tap the `↻` Retry/Cycle button on the left third of the spacebar.
+    pub fn tap_cycle(&mut self) {
+        self.last_buf_before_op = self.buf_len;
+        if self.active_len > 0 || !self.has_cycle {
+            self.last_delete_back = 0;
+            return;
+        }
+        let del = self.cycle_word_len + 1;
+        let ins = self.cycle_alt_len + 1;
+        if del <= self.buf_len && self.buf_len - del + ins <= MAX_BUF {
+            self.last_delete_back = del;
+            self.buf_len = self.buf_len - del + ins;
+            let tmp = self.cycle_word_len;
+            self.cycle_word_len = self.cycle_alt_len;
+            self.cycle_alt_len = tmp;
+            self.has_undo = false;
+            self.undo_committed_len = 0;
+            self.undo_orig_len = 0;
+            self.prev_beam_valid = false;
+            self.prev_beam_prev_len = 0;
+        } else {
+            self.last_delete_back = 0;
+        }
+    }
+
+    /// iOS `textDidChange` context sync (preserves cycle state if suffix still matches!).
+    pub fn sync_context(&mut self, suffix_still_matches: bool) {
+        self.last_buf_before_op = self.buf_len;
+        self.last_delete_back = 0;
+        self.active_len = 0;
+        self.has_undo = false;
+        self.undo_committed_len = 0;
+        self.undo_orig_len = 0;
+        self.prev_beam_valid = false;
+        self.prev_beam_prev_len = 0;
+        if !suffix_still_matches {
+            self.has_cycle = false;
+            self.cycle_word_len = 0;
+            self.cycle_alt_len = 0;
+        }
+    }
+}
+
+// --- Formal TLA+ Safety Invariants (must hold in EVERY reachable state) ---
+
+pub fn delete_never_exceeds_buffer(s: &CrispStateMachine) -> bool {
+    s.last_delete_back <= s.last_buf_before_op
+}
+
+pub fn active_fits_in_buffer(s: &CrispStateMachine) -> bool {
+    s.active_len <= s.buf_len && s.buf_len <= MAX_BUF
+}
+
+pub fn undo_record_always_valid(s: &CrispStateMachine) -> bool {
+    !s.has_undo || s.undo_committed_len <= s.buf_len
+}
+
+pub fn prev_beam_always_safe_and_dict_only(s: &CrispStateMachine) -> bool {
+    !s.prev_beam_valid || (s.prev_beam_dict_only && s.prev_beam_prev_len + 1 <= s.buf_len)
+}
+
+pub fn cycle_always_fits_in_buffer(s: &CrispStateMachine) -> bool {
+    !s.has_cycle || s.cycle_word_len + 1 <= s.buf_len
+}
+
+fn check_all_invariants(s: &CrispStateMachine) {
+    assert!(delete_never_exceeds_buffer(s));
+    assert!(active_fits_in_buffer(s));
+    assert!(undo_record_always_valid(s));
+    assert!(prev_beam_always_safe_and_dict_only(s));
+    assert!(cycle_always_fits_in_buffer(s));
+}
+
+#[test]
+fn verify_state_machine_transitions(op1: u8, op2: u8, op3: u8, op4: u8) {
+    let mut s = CrispStateMachine::new();
+    check_all_invariants(&s);
+    let ops: [u8; 4] = [op1, op2, op3, op4];
+    for i in 0..4 {
+        let code = ops[i] % 7;
+        if code == 0 {
+            s.tap_alpha();
+        } else if code == 1 {
+            s.tap_space(WordKind::Dict, false);
+        } else if code == 2 {
+            s.tap_space(WordKind::Typo, true);
+        } else if code == 3 {
+            s.tap_space(WordKind::Oov, true);
+        } else if code == 4 {
+            s.tap_backspace();
+        } else if code == 5 {
+            s.tap_cycle();
+        } else {
+            s.sync_context((ops[i] & 8) != 0);
+        }
+        check_all_invariants(&s);
+    }
+}

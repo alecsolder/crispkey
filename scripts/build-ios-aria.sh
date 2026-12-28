@@ -19,8 +19,11 @@ SIM_OUT="$ROOT_DIR/ios/lib/iphonesimulator/libcrispkey_core.a"
 
 mkdir -p "$(dirname "$HEADER_OUT")" "$(dirname "$IOS_OUT")" "$(dirname "$SIM_OUT")"
 
-echo "==> Running Aria test suite..."
-"$ARIA_BIN" test "$ENTRY"
+echo "==> Running Aria test + coverage-guided fuzz suite..."
+"$ARIA_BIN" test --fuzz "$ENTRY"
+
+echo "==> Running Aria SMT + Tree Borrows formal state-machine verification..."
+"$ARIA_BIN" test --verify "$ROOT_DIR/aria-core/state_model.aria"
 
 echo "==> Generating C header via aria bindgen --c..."
 "$ARIA_BIN" bindgen --c --target aarch64-ios "$ENTRY" -o "$HEADER_OUT"
