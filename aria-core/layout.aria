@@ -219,6 +219,17 @@ impl KeyboardLayout {
         let mut best_d2: f32 = 1_000_000.0;
         for i in 0..self.keys.len() {
             let k = self.keys[i];
+            // Guard Return/Enter against accidental sends: never let gap/edge taps near
+            // Spacebar, `m`, or Backspace snap onto Return; require an interior hit!
+            if k.kind == KeyKind::Return {
+                let rx0 = k.x + 0.022;
+                let rx1 = k.x + k.w - 0.008;
+                let ry0 = k.y + 0.022;
+                let ry1 = k.y + k.h - 0.006;
+                if x < rx0 || x > rx1 || y < ry0 || y > ry1 {
+                    continue;
+                }
+            }
             let clamped_x = f32_clamp(x, k.x, k.x + k.w);
             let clamped_y = f32_clamp(y, k.y, k.y + k.h);
             let dx_box = x - clamped_x;

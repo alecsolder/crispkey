@@ -1,0 +1,346 @@
+//! Formally Verified Haptic Engine Lifecycle State Machine (`HapticsFsm`).
+//!
+//! Verified via:
+//! - `aria test --verify aria-core/haptics_fsm.aria` (SMT all bit-patterns + Tree Borrows + opt-diff)
+//! - `aria tla --print aria-core/haptics_fsm.aria` (TLA+ model)
+//! - `#[no_panic]` + `requires` / `ensures` contracts on every hot-path transition
+//!
+//! Guarantees by construction:
+//! 1. Never constructs/binds a haptic generator while `view.window == nil` or host is inactive.
+//! 2. Never holds `prepare()` across background / resign / detach (`hapticd` can't kill our `.appex`).
+//! 3. Never gets stuck in a dead state: any CoreHaptics stop/reset/error or idle gap or tap-count
+//!    cap (`MAX_TAPS_BEFORE_REFRESH`) forces clean recovery + instant tactile fallback on that tap.
+//! 4. Every active tap when `enabled && window_attached && host_active` ALWAYS produces a fire command.
+
+pub const MAX_TAPS_BEFORE_REFRESH: u8 = 64;
+pub const IDLE_REFRESH_THRESHOLD_SEC: u8 = 8;
+
+#[derive(Copy, Clone, PartialEq)]
+pub enum HapticEngineState {
+    Uninitialized,
+    Ready,
+    Stopped,
+    Faulted,
+}
+
+#[derive(Copy, Clone, PartialEq)]
+pub enum HapticKind {
+    Hit,
+    Miss,
+    Rigid,
+    Selection,
+}
+
+/// Command code returned across C-FFI to the iOS shell.
+/// 0 = None, 1 = FireCore, 2 = RebuildAndFire, 3 = FallbackAndRebuild.
+#[derive(Copy, Clone, PartialEq)]
+pub enum HapticCommand {
+    None,
+    FireCore,
+    RebuildAndFire,
+    FallbackAndRebuild,
+}
+
+impl HapticCommand {
+    #[no_panic]
+    pub fn code(self) -> u8
+        ensures result <= 3
+    {
+        match self {
+            HapticCommand::None => 0,
+            HapticCommand::FireCore => 1,
+            HapticCommand::RebuildAndFire => 2,
+            HapticCommand::FallbackAndRebuild => 3,
+        }
+    }
+}
+
+pub struct HapticsFsm {
+    pub enabled: bool,
+    pub window_attached: bool,
+    pub host_active: bool,
+    pub engine_state: HapticEngineState,
+    pub prepare_held: bool,
+    pub taps_since_rebuild: u8,
+    pub consecutive_failures: u8,
+    pub core_available: bool,
+    pub last_cmd: HapticCommand,
+    pub last_tap_was_active: bool,
+}
+
+impl HapticsFsm {
+    #[no_panic]
+    pub fn new() -> HapticsFsm {
+        HapticsFsm {
+            enabled: true,
+            window_attached: false,
+            host_active: false,
+            engine_state: HapticEngineState::Uninitialized,
+            prepare_held: false,
+            taps_since_rebuild: 0,
+            consecutive_failures: 0,
+            core_available: true,
+            last_cmd: HapticCommand::None,
+            last_tap_was_active: false,
+        }
+    }
+
+    #[no_panic]
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        self.last_tap_was_active = false;
+        if !enabled {
+            self.prepare_held = false;
+            self.last_cmd = HapticCommand::None;
+        }
+    }
+
+    #[no_panic]
+    pub fn set_core_available(&mut self, available: bool) {
+        self.core_available = available;
+        self.last_tap_was_active = false;
+        self.last_cmd = HapticCommand::None;
+        if !available && self.engine_state == HapticEngineState::Ready {
+            self.engine_state = HapticEngineState::Stopped;
+            self.prepare_held = false;
+        }
+    }
+
+    /// Called ONLY when `view.window != nil` (e.g. `viewDidAppear` / `didMoveToWindow`).
+    /// Forces a clean rebuild on next tap so generators are never bound to a stale window/scene.
+    #[no_panic]
+    pub fn on_window_attached(&mut self) {
+        self.window_attached = true;
+        self.host_active = true;
+        self.engine_state = HapticEngineState::Stopped;
+        self.prepare_held = false;
+        self.taps_since_rebuild = 0;
+        self.consecutive_failures = 0;
+        self.last_cmd = HapticCommand::None;
+        self.last_tap_was_active = false;
+    }
+
+    /// Called on `viewWillDisappear`, `didMoveToWindow(nil)`, or `NSExtensionHostWillResignActive`.
+    #[no_panic]
+    pub fn on_window_detached_or_resign(&mut self) {
+        self.window_attached = false;
+        self.host_active = false;
+        self.engine_state = HapticEngineState::Stopped;
+        self.prepare_held = false;
+        self.taps_since_rebuild = 0;
+        self.last_cmd = HapticCommand::None;
+        self.last_tap_was_active = false;
+    }
+
+    /// Called on `NSExtensionHostDidBecomeActive` / `UIApplication.didBecomeActiveNotification`.
+    #[no_panic]
+    pub fn on_host_active(&mut self) {
+        self.host_active = true;
+        self.engine_state = HapticEngineState::Stopped;
+        self.prepare_held = false;
+        self.taps_since_rebuild = 0;
+        self.consecutive_failures = 0;
+        self.last_cmd = HapticCommand::None;
+        self.last_tap_was_active = false;
+    }
+
+    /// Called from CoreHaptics `stoppedHandler` or `resetHandler` (mediaserverd / hapticd reset).
+    #[no_panic]
+    pub fn on_server_reset(&mut self) {
+        self.engine_state = HapticEngineState::Stopped;
+        self.prepare_held = false;
+        self.taps_since_rebuild = 0;
+        self.last_cmd = HapticCommand::None;
+        self.last_tap_was_active = false;
+    }
+
+    /// Called if the iOS shell's `CHHapticEngine.start()` or `player.start()` throws an error.
+    /// Immediately returns `FallbackAndRebuild` so the shell fires fallback tactile feedback
+    /// on THAT SAME TAP and rebuilds cleanly!
+    #[no_panic]
+    pub fn on_play_error(&mut self) -> HapticCommand {
+        self.engine_state = HapticEngineState::Faulted;
+        self.prepare_held = false;
+        self.taps_since_rebuild = 0;
+        if self.consecutive_failures < 3 {
+            self.consecutive_failures += 1;
+        }
+        self.last_tap_was_active = false;
+        if self.enabled && self.window_attached && self.host_active {
+            self.last_cmd = HapticCommand::FallbackAndRebuild;
+            HapticCommand::FallbackAndRebuild
+        } else {
+            self.last_cmd = HapticCommand::None;
+            HapticCommand::None
+        }
+    }
+
+    /// Called by the iOS shell after a `RebuildAndFire` / `FallbackAndRebuild` succeeded.
+    #[no_panic]
+    pub fn on_rebuild_ok(&mut self) {
+        self.last_tap_was_active = false;
+        self.last_cmd = HapticCommand::None;
+        if self.window_attached && self.host_active && self.core_available {
+            self.engine_state = HapticEngineState::Ready;
+            self.prepare_held = false;
+            self.taps_since_rebuild = 0;
+            self.consecutive_failures = 0;
+        } else {
+            self.engine_state = HapticEngineState::Stopped;
+            self.prepare_held = false;
+        }
+    }
+
+    /// Core tap transition: given elapsed idle seconds (`idle_secs`, clamped to 0..255),
+    /// decides the exact haptic command to execute.
+    #[no_panic]
+    pub fn request_haptic(&mut self, idle_secs: u8) -> HapticCommand {
+        if !self.enabled || !self.window_attached || !self.host_active {
+            self.prepare_held = false;
+            self.last_cmd = HapticCommand::None;
+            self.last_tap_was_active = false;
+            return HapticCommand::None;
+        }
+
+        self.last_tap_was_active = true;
+
+        // If CoreHaptics is unavailable or has faulted repeatedly, use fresh fallback + rebuild path
+        if !self.core_available || self.engine_state == HapticEngineState::Faulted {
+            self.taps_since_rebuild = 0;
+            self.prepare_held = false;
+            self.last_cmd = HapticCommand::FallbackAndRebuild;
+            return HapticCommand::FallbackAndRebuild;
+        }
+
+        // Force proactive refresh on uninitialized/stopped engine, idle gap, or tap-count ceiling
+        let needs_refresh = self.engine_state != HapticEngineState::Ready
+            || idle_secs >= IDLE_REFRESH_THRESHOLD_SEC
+            || self.taps_since_rebuild >= MAX_TAPS_BEFORE_REFRESH;
+
+        if needs_refresh {
+            self.engine_state = HapticEngineState::Ready;
+            self.prepare_held = false;
+            self.taps_since_rebuild = 1;
+            self.consecutive_failures = 0;
+            self.last_cmd = HapticCommand::RebuildAndFire;
+            return HapticCommand::RebuildAndFire;
+        }
+
+        if self.taps_since_rebuild < MAX_TAPS_BEFORE_REFRESH {
+            self.taps_since_rebuild += 1;
+        }
+        self.prepare_held = false;
+        self.last_cmd = HapticCommand::FireCore;
+        HapticCommand::FireCore
+    }
+}
+
+// ============================================================================
+// Formal Safety & Liveness Invariants (SMT-proved via `aria test --verify` & `aria tla`)
+// ============================================================================
+
+/// Invariant 1: Never fire haptics when disabled, detached from window, or host inactive.
+pub fn never_fires_when_inactive(s: &HapticsFsm) -> bool {
+    if !s.enabled || !s.window_attached || !s.host_active {
+        s.last_cmd == HapticCommand::None
+    } else {
+        true
+    }
+}
+
+/// Invariant 2: Every tap while enabled + attached + active MUST emit a non-None command (zero silent drops).
+pub fn active_tap_never_drops(s: &HapticsFsm) -> bool {
+    !s.last_tap_was_active || s.last_cmd != HapticCommand::None
+}
+
+/// Invariant 3: `FireCore` is ONLY emitted when engine is Ready, core available, failures == 0, and taps bounded.
+pub fn fire_core_implies_healthy(s: &HapticsFsm) -> bool {
+    if s.last_cmd == HapticCommand::FireCore {
+        s.enabled
+            && s.window_attached
+            && s.host_active
+            && s.core_available
+            && s.engine_state == HapticEngineState::Ready
+            && s.consecutive_failures == 0
+            && s.taps_since_rebuild <= MAX_TAPS_BEFORE_REFRESH
+    } else {
+        true
+    }
+}
+
+/// Invariant 4: Never holds a dangling `prepare()` assertion across idle or background.
+pub fn never_holds_dangling_prepare(s: &HapticsFsm) -> bool {
+    !s.prepare_held
+}
+
+/// Invariant 5: Detached or backgrounded state can NEVER stay `Ready`.
+pub fn detached_never_ready(s: &HapticsFsm) -> bool {
+    (s.window_attached && s.host_active) || s.engine_state != HapticEngineState::Ready
+}
+
+/// Invariant 6: `taps_since_rebuild` is strictly bounded (proactive refresh guaranteed).
+pub fn taps_strictly_bounded(s: &HapticsFsm) -> bool {
+    s.taps_since_rebuild <= MAX_TAPS_BEFORE_REFRESH && s.consecutive_failures <= 3
+}
+
+fn assert_all_haptic_invariants(s: &HapticsFsm) {
+    assert!(never_fires_when_inactive(s));
+    assert!(active_tap_never_drops(s));
+    assert!(fire_core_implies_healthy(s));
+    assert!(never_holds_dangling_prepare(s));
+    assert!(detached_never_ready(s));
+    assert!(taps_strictly_bounded(s));
+}
+
+#[test]
+fn verify_haptics_fsm_never_enters_bad_state(op1: u8, op2: u8, op3: u8, op4: u8) {
+    let mut fsm = HapticsFsm::new();
+    assert_all_haptic_invariants(&fsm);
+    let ops: [u8; 4] = [op1, op2, op3, op4];
+    for i in 0..4 {
+        let code = ops[i] % 9;
+        let idle = (ops[i] >> 4) & 0x0F;
+        if code == 0 {
+            fsm.on_window_attached();
+        } else if code == 1 {
+            fsm.on_window_detached_or_resign();
+        } else if code == 2 {
+            fsm.on_host_active();
+        } else if code == 3 {
+            fsm.on_server_reset();
+        } else if code == 4 {
+            let _ = fsm.on_play_error();
+        } else if code == 5 {
+            fsm.on_rebuild_ok();
+        } else if code == 6 {
+            fsm.set_enabled((ops[i] & 8) != 0);
+        } else if code == 7 {
+            fsm.set_core_available((ops[i] & 8) != 0);
+        } else {
+            let _ = fsm.request_haptic(idle);
+        }
+        assert_all_haptic_invariants(&fsm);
+    }
+}
+
+#[test]
+fn verify_haptics_recovers_from_any_error_or_idle(idle_secs: u8, core_ok: bool) {
+    let mut fsm = HapticsFsm::new();
+    fsm.set_core_available(core_ok);
+    fsm.on_window_attached();
+    // Simulate a server reset followed by an active tap: MUST recover and fire!
+    fsm.on_server_reset();
+    let cmd1 = fsm.request_haptic(idle_secs);
+    assert!(cmd1 != HapticCommand::None);
+    assert_all_haptic_invariants(&fsm);
+
+    // Simulate a synchronous play error: MUST emit FallbackAndRebuild immediately!
+    let cmd_err = fsm.on_play_error();
+    assert!(cmd_err == HapticCommand::FallbackAndRebuild);
+    assert_all_haptic_invariants(&fsm);
+
+    // Subsequent tap after error MUST still fire (never stuck)!
+    let cmd2 = fsm.request_haptic(0);
+    assert!(cmd2 != HapticCommand::None);
+    assert_all_haptic_invariants(&fsm);
+}

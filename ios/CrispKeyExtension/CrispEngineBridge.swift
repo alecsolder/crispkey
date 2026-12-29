@@ -187,6 +187,39 @@ final class CrispEngineBridge {
         crispkey_reset_calibration(ptr)
     }
 
+    enum HapticFsmEvent: UInt8 {
+        case windowAttached = 0
+        case detachedOrResign = 1
+        case hostActive = 2
+        case serverReset = 3
+        case playError = 4
+        case rebuildOk = 5
+        case enable = 6
+        case disable = 7
+        case coreAvailable = 8
+        case coreUnavailable = 9
+    }
+
+    enum HapticFsmCommand: UInt8 {
+        case none = 0
+        case fireCore = 1
+        case rebuildAndFire = 2
+        case fallbackAndRebuild = 3
+    }
+
+    @discardableResult
+    func hapticsEvent(_ event: HapticFsmEvent) -> HapticFsmCommand {
+        guard let ptr = raw else { return .none }
+        let code = crispkey_haptics_event(ptr, event.rawValue)
+        return HapticFsmCommand(rawValue: code) ?? .none
+    }
+
+    func requestHaptic(idleSecs: UInt8) -> HapticFsmCommand {
+        guard let ptr = raw else { return .none }
+        let code = crispkey_haptics_request(ptr, idleSecs)
+        return HapticFsmCommand(rawValue: code) ?? .none
+    }
+
     private func decodeString(_ bytes: CrispBytes) -> String? {
         guard bytes.len > 0, let base = bytes.ptr else { return nil }
         return String(bytes: UnsafeBufferPointer(start: base, count: Int(bytes.len)), encoding: .utf8)

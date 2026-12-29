@@ -24,6 +24,7 @@ echo "==> Running Aria test + coverage-guided fuzz suite..."
 
 echo "==> Running Aria SMT + Tree Borrows formal state-machine verification..."
 "$ARIA_BIN" test --verify "$ROOT_DIR/aria-core/state_model.aria"
+"$ARIA_BIN" test --verify "$ROOT_DIR/aria-core/haptics_fsm.aria"
 
 echo "==> Generating C header via aria bindgen --c..."
 "$ARIA_BIN" bindgen --c --target aarch64-ios "$ENTRY" -o "$HEADER_OUT"

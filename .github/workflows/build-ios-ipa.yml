@@ -23,6 +23,7 @@ jobs:
           ARIA="$HOME/.aria/bin/aria"
           "$ARIA" test --fuzz aria-core/crispkey_core.aria
           "$ARIA" test --verify aria-core/state_model.aria
+          "$ARIA" test --verify aria-core/haptics_fsm.aria
 
       - name: Build & smoke-test Aria ES2022 JS target
         run: |

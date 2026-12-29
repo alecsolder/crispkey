@@ -5,6 +5,7 @@ use calibration::{HandPosture, ThumbCalibrator};
 use context::{TypingContextMode, classify_context};
 use context_lm;
 use decoder::{Candidate, decode};
+use haptics_fsm::{HapticCommand, HapticsFsm};
 use layout::{KeyCap, KeyKind, KeyboardLayout, ShiftState};
 use lexicon::Lexicon;
 use personal_lm::PersonalLM;
@@ -49,6 +50,7 @@ pub struct CrispEngine {
     pub lexicon: Lexicon,
     pub personal_lm: PersonalLM,
     pub calibrator: ThumbCalibrator,
+    pub haptics: HapticsFsm,
     pub shift: ShiftState,
     pub autocorrect_enabled: bool,
     pub swipe_enabled: bool,
@@ -398,6 +400,7 @@ impl CrispEngine {
             lexicon,
             personal_lm: PersonalLM::new(alloc),
             calibrator: ThumbCalibrator::new(),
+            haptics: HapticsFsm::new(),
             shift: ShiftState::Lower,
             autocorrect_enabled: true,
             swipe_enabled: true,
@@ -810,6 +813,10 @@ impl CrispEngine {
                 self.populate_next_word_candidates();
             }
             KeyKind::Return => {
+                // Reject sloppy high-drift touches on Return so sliding off Spacebar/Backspace never sends
+                if drift_norm > 0.12 {
+                    return self.write_action_json(res);
+                }
                 self.just_swiped = None;
                 self.commit_active_with_delimiter('\n', true, &mut res);
                 self.populate_next_word_candidates();
@@ -2113,6 +2120,62 @@ pub unsafe fn crispkey_word_count(engine: Ptr<CrispEngine>) -> usize {
     engine.get().word_count()
 }
 
+/// Drive the SMT-verified `HapticsFsm` lifecycle from iOS (`0=WindowAttached`, `1=DetachedOrResign`,
+/// `2=HostActive`, `3=ServerReset`, `4=PlayError`, `5=RebuildOk`, `6=Enable`, `7=Disable`,
+/// `8=CoreAvailable`, `9=CoreUnavailable`). Returns `HapticCommand` code (`0..=3`).
+#[cfg(not(target_arch = "js"))]
+#[export(c, "crispkey_haptics_event")]
+pub unsafe fn crispkey_haptics_event(engine: Ptr<CrispEngine>, event_code: u8) -> u8 {
+    if engine.is_null() {
+        return 0;
+    }
+    let eng = engine.get_mut();
+    if event_code == 0 {
+        eng.haptics.on_window_attached();
+        0
+    } else if event_code == 1 {
+        eng.haptics.on_window_detached_or_resign();
+        0
+    } else if event_code == 2 {
+        eng.haptics.on_host_active();
+        0
+    } else if event_code == 3 {
+        eng.haptics.on_server_reset();
+        0
+    } else if event_code == 4 {
+        eng.haptics.on_play_error().code()
+    } else if event_code == 5 {
+        eng.haptics.on_rebuild_ok();
+        0
+    } else if event_code == 6 {
+        eng.haptics.set_enabled(true);
+        0
+    } else if event_code == 7 {
+        eng.haptics.set_enabled(false);
+        0
+    } else if event_code == 8 {
+        eng.haptics.set_core_available(true);
+        0
+    } else if event_code == 9 {
+        eng.haptics.set_core_available(false);
+        0
+    } else {
+        0
+    }
+}
+
+/// Request a haptic pulse through the SMT-verified `HapticsFsm`.
+/// Returns `0=None, 1=FireCore, 2=RebuildAndFire, 3=FallbackAndRebuild`.
+#[cfg(not(target_arch = "js"))]
+#[export(c, "crispkey_haptics_request")]
+pub unsafe fn crispkey_haptics_request(engine: Ptr<CrispEngine>, idle_secs: u8) -> u8 {
+    if engine.is_null() {
+        return 0;
+    }
+    let eng = engine.get_mut();
+    eng.haptics.request_haptic(idle_secs).code()
+}
+
 // ============================================================================
 // Tests (run via `aria test`)
 // ============================================================================
@@ -2294,6 +2357,27 @@ fn test_swipe_and_layout_json() {
     let sw = eng.on_swipe(&pts, 500);
     assert!(sw.contains("\"swiped\":true"));
     assert!(sw.contains("\"insert\":\"the\""));
+}
+
+#[test]
+fn test_return_key_not_overly_sensitive() {
+    let mut eng = CrispEngine::new_for_fuzz(test_heap());
+    // Gap just left of Return (facing Spacebar) must resolve to Space, NOT Return!
+    let left_gap = eng.on_tap(0.76, 0.87, 0.01, 100, false);
+    assert!(!left_gap.contains("\"insert\":\"\\n\""));
+    assert!(left_gap.contains("\"insert\":\" \""));
+
+    // Gap just above Return (facing Backspace) must NOT fire Return!
+    let top_gap = eng.on_tap(0.88, 0.78, 0.01, 200, false);
+    assert!(!top_gap.contains("\"insert\":\"\\n\""));
+
+    // High-drift swipe/graze across Return must NOT fire Return!
+    let drifty = eng.on_tap(0.87, 0.88, 0.18, 300, false);
+    assert!(!drifty.contains("\"insert\":\"\\n\""));
+
+    // Deliberate low-drift tap squarely inside Return DOES fire newline!
+    let clean = eng.on_tap(0.87, 0.88, 0.02, 400, false);
+    assert!(clean.contains("\"insert\":\"\\n\""));
 }
 
 #[test]

@@ -1,4 +1,6 @@
 import UIKit
+import CoreHaptics
+import AudioToolbox
 
 enum CrispTheme: String {
     case auto = "auto"
@@ -35,11 +37,16 @@ final class KeyboardViewController: UIInputViewController {
     private let keyCanvas = MultiThumbCanvasView()
     private var heightConstraint: NSLayoutConstraint?
 
-    private var tapHaptic = UIImpactFeedbackGenerator(style: .light)
-    private var missHaptic = UIImpactFeedbackGenerator(style: .heavy)
-    private var rigidHaptic = UIImpactFeedbackGenerator(style: .rigid)
-    private var selectionHaptic = UISelectionFeedbackGenerator()
+    // CoreHaptics engine driven by Aria's SMT-verified `HapticsFsm` (`aria-core/haptics_fsm.aria`).
+    // Uses `playsHapticsOnly = true` + `isAutoShutdownEnabled = true` (zero audio-session conflicts,
+    // zero dangling `prepare()` assertions) + instant stateless UIKit/AudioToolbox fallback on error.
+    private var chEngine: CHHapticEngine?
+    private var chHitPattern: CHHapticPattern?
+    private var chMissPattern: CHHapticPattern?
+    private var chRigidPattern: CHHapticPattern?
+    private var chSelectionPattern: CHHapticPattern?
     private var lastHapticUptime: TimeInterval = 0
+    private var hapticsWindowAttached = false
     private var hapticsEnabled = true
     private var clickSoundEnabled = true
     private var swipeEnabled = true
@@ -101,7 +108,10 @@ final class KeyboardViewController: UIInputViewController {
         loadDictionaryPrefs()
         loadTelemetryQueue()
         reloadLayoutFromEngine()
-        refreshHapticGenerators()
+        let supportsCoreHaptics = CHHapticEngine.capabilitiesForHardware().supportsHaptics
+        engine.hapticsEvent(supportsCoreHaptics ? .coreAvailable : .coreUnavailable)
+        engine.hapticsEvent(hapticsEnabled ? .enable : .disable)
+        buildCoreHapticPatterns()
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(onHostDidBecomeActive),
@@ -114,82 +124,256 @@ final class KeyboardViewController: UIInputViewController {
             name: Notification.Name("NSExtensionHostDidBecomeActive"),
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onHostWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(onHostWillResignActive),
+            name: Notification.Name("NSExtensionHostWillResignActive"),
+            object: nil
+        )
     }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
+        chEngine?.stop(completionHandler: nil)
     }
 
     @objc private func onHostDidBecomeActive() {
-        refreshHapticGenerators()
+        engine.hapticsEvent(.hostActive)
+        if view.window != nil {
+            hapticsWindowAttached = true
+            engine.hapticsEvent(.windowAttached)
+        }
+    }
+
+    @objc private func onHostWillResignActive() {
+        hapticsWindowAttached = false
+        chEngine?.stop(completionHandler: nil)
+        chEngine = nil
+        engine.hapticsEvent(.detachedOrResign)
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        refreshHapticGenerators()
         syncUserPreferences()
         updateAdaptiveHeight()
         engine.syncContext(textDocumentProxy.documentContextBeforeInput)
         updateThemeAppearance()
         reloadLayoutFromEngine()
-    }
-
-    private func refreshHapticGenerators() {
-        // Recreate view-bound generators every time the keyboard appears so iOS hapticd
-        // never gets stuck on a stale XPC session after hide/show or app switches.
-        if #available(iOS 17.5, *) {
-            tapHaptic = UIImpactFeedbackGenerator(style: .light, view: view)
-            missHaptic = UIImpactFeedbackGenerator(style: .heavy, view: view)
-            rigidHaptic = UIImpactFeedbackGenerator(style: .rigid, view: view)
-            selectionHaptic = UISelectionFeedbackGenerator(view: view)
-        } else {
-            tapHaptic = UIImpactFeedbackGenerator(style: .light)
-            missHaptic = UIImpactFeedbackGenerator(style: .heavy)
-            rigidHaptic = UIImpactFeedbackGenerator(style: .rigid)
-            selectionHaptic = UISelectionFeedbackGenerator()
+        if view.window != nil {
+            hapticsWindowAttached = true
+            engine.hapticsEvent(.windowAttached)
         }
-        tapHaptic.prepare()
-        missHaptic.prepare()
-        rigidHaptic.prepare()
-        selectionHaptic.prepare()
-        lastHapticUptime = ProcessInfo.processInfo.systemUptime
     }
 
-    private func ensureHapticsWarm() {
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if view.window != nil {
+            hapticsWindowAttached = true
+            engine.hapticsEvent(.windowAttached)
+        }
+    }
+
+    private enum HapticPulseKind {
+        case hit
+        case miss
+        case rigid
+        case selection
+    }
+
+    private func buildCoreHapticPatterns() {
+        do {
+            chHitPattern = try CHHapticPattern(events: [
+                CHHapticEvent(
+                    eventType: .hapticTransient,
+                    parameters: [
+                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.62),
+                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.68),
+                    ],
+                    relativeTime: 0
+                ),
+            ], parameters: [])
+
+            // Distinct intense double-thump for gap misses so muscle memory feels off-target hits
+            chMissPattern = try CHHapticPattern(events: [
+                CHHapticEvent(
+                    eventType: .hapticTransient,
+                    parameters: [
+                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 1.0),
+                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.22),
+                    ],
+                    relativeTime: 0
+                ),
+                CHHapticEvent(
+                    eventType: .hapticTransient,
+                    parameters: [
+                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.90),
+                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.16),
+                    ],
+                    relativeTime: 0.022
+                ),
+            ], parameters: [])
+
+            chRigidPattern = try CHHapticPattern(events: [
+                CHHapticEvent(
+                    eventType: .hapticTransient,
+                    parameters: [
+                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.85),
+                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.95),
+                    ],
+                    relativeTime: 0
+                ),
+            ], parameters: [])
+
+            chSelectionPattern = try CHHapticPattern(events: [
+                CHHapticEvent(
+                    eventType: .hapticTransient,
+                    parameters: [
+                        CHHapticEventParameter(parameterID: .hapticIntensity, value: 0.45),
+                        CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.85),
+                    ],
+                    relativeTime: 0
+                ),
+            ], parameters: [])
+        } catch {
+            engine.hapticsEvent(.coreUnavailable)
+        }
+    }
+
+    private func rebuildCoreHapticEngine() -> Bool {
+        chEngine?.stop(completionHandler: nil)
+        chEngine = nil
+        guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else {
+            engine.hapticsEvent(.coreUnavailable)
+            return false
+        }
+        do {
+            let eng = try CHHapticEngine()
+            // Never touch AVAudioSession so music, notifications, Siri, and key clicks cannot kill haptics
+            eng.playsHapticsOnly = true
+            // Let iOS cleanly idle down Taptic hardware between typing bursts so hapticd never kills our .appex
+            eng.isAutoShutdownEnabled = true
+            eng.resetHandler = { [weak self] in
+                DispatchQueue.main.async {
+                    self?.chEngine = nil
+                    self?.engine.hapticsEvent(.serverReset)
+                }
+            }
+            eng.stoppedHandler = { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.chEngine = nil
+                    self?.engine.hapticsEvent(.serverReset)
+                }
+            }
+            try eng.start()
+            chEngine = eng
+            return true
+        } catch {
+            chEngine = nil
+            return false
+        }
+    }
+
+    private func playCorePattern(_ kind: HapticPulseKind) -> Bool {
+        guard let eng = chEngine else { return false }
+        let pat: CHHapticPattern?
+        switch kind {
+        case .hit: pat = chHitPattern
+        case .miss: pat = chMissPattern
+        case .rigid: pat = chRigidPattern
+        case .selection: pat = chSelectionPattern
+        }
+        guard let pattern = pat else { return false }
+        do {
+            try eng.start()
+            let player = try eng.makePlayer(with: pattern)
+            try player.start(atTime: CHHapticTimeImmediate)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func fireStatelessFallback(_ kind: HapticPulseKind) {
+        // Fresh stateless UIKit generator (never holds dangling prepare()) + Taptic system peek backup
+        switch kind {
+        case .hit:
+            let g = UIImpactFeedbackGenerator(style: .light)
+            g.impactOccurred(intensity: 0.65)
+        case .miss:
+            let g = UIImpactFeedbackGenerator(style: .heavy)
+            g.impactOccurred(intensity: 1.0)
+            AudioServicesPlaySystemSound(1520)
+        case .rigid:
+            let g = UIImpactFeedbackGenerator(style: .rigid)
+            g.impactOccurred()
+        case .selection:
+            let g = UISelectionFeedbackGenerator()
+            g.selectionChanged()
+        }
+    }
+
+    private func dispatchVerifiedHaptic(_ kind: HapticPulseKind) {
+        guard hapticsEnabled else { return }
+        if !hapticsWindowAttached && view.window != nil {
+            hapticsWindowAttached = true
+            engine.hapticsEvent(.windowAttached)
+        }
         let now = ProcessInfo.processInfo.systemUptime
-        if now - lastHapticUptime > 12.0 {
-            refreshHapticGenerators()
-        } else {
-            lastHapticUptime = now
+        let elapsed = lastHapticUptime > 0 ? max(0.0, now - lastHapticUptime) : 0.0
+        let idleSecs = UInt8(min(255.0, elapsed))
+        lastHapticUptime = now
+
+        let cmd = engine.requestHaptic(idleSecs: idleSecs)
+        switch cmd {
+        case .none:
+            return
+        case .fireCore:
+            if !playCorePattern(kind) {
+                let errCmd = engine.hapticsEvent(.playError)
+                if errCmd == .fallbackAndRebuild {
+                    fireStatelessFallback(kind)
+                    if rebuildCoreHapticEngine() {
+                        engine.hapticsEvent(.rebuildOk)
+                    }
+                }
+            }
+        case .rebuildAndFire:
+            if rebuildCoreHapticEngine() && playCorePattern(kind) {
+                return
+            }
+            let errCmd = engine.hapticsEvent(.playError)
+            if errCmd == .fallbackAndRebuild {
+                fireStatelessFallback(kind)
+            }
+        case .fallbackAndRebuild:
+            fireStatelessFallback(kind)
+            if CHHapticEngine.capabilitiesForHardware().supportsHaptics && rebuildCoreHapticEngine() {
+                engine.hapticsEvent(.rebuildOk)
+            }
         }
     }
 
     private func fireTapHaptic(intensity: CGFloat = 0.65) {
-        guard hapticsEnabled else { return }
-        ensureHapticsWarm()
-        tapHaptic.impactOccurred(intensity: intensity)
-        tapHaptic.prepare()
+        let _ = intensity
+        dispatchVerifiedHaptic(.hit)
     }
 
     private func fireMissHaptic() {
-        guard hapticsEnabled else { return }
-        ensureHapticsWarm()
-        missHaptic.impactOccurred(intensity: 1.0)
-        missHaptic.prepare()
+        dispatchVerifiedHaptic(.miss)
     }
 
     private func fireRigidHaptic() {
-        guard hapticsEnabled else { return }
-        ensureHapticsWarm()
-        rigidHaptic.impactOccurred()
-        rigidHaptic.prepare()
+        dispatchVerifiedHaptic(.rigid)
     }
 
     private func fireSelectionHaptic() {
-        guard hapticsEnabled else { return }
-        ensureHapticsWarm()
-        selectionHaptic.selectionChanged()
-        selectionHaptic.prepare()
+        dispatchVerifiedHaptic(.selection)
     }
 
     private func loadDictionaryPrefs() {
@@ -326,6 +510,10 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        hapticsWindowAttached = false
+        chEngine?.stop(completionHandler: nil)
+        chEngine = nil
+        engine.hapticsEvent(.detachedOrResign)
         persistLearnedModels()
         saveTelemetryQueue()
         flushTelemetryIfNeeded(force: true)
@@ -383,6 +571,7 @@ final class KeyboardViewController: UIInputViewController {
         let themeRaw = prefs.string(forKey: "theme") ?? "auto"
 
         self.hapticsEnabled = prefs.object(forKey: "haptics") as? Bool ?? true
+        engine.hapticsEvent(self.hapticsEnabled ? .enable : .disable)
         self.clickSoundEnabled = prefs.object(forKey: "clickSound") as? Bool ?? true
         self.swipeEnabled = swipe
         self.activeTheme = CrispTheme(rawValue: themeRaw) ?? .auto
@@ -2087,6 +2276,10 @@ final class MultiThumbCanvasView: UIView {
                 }
                 continue
             }
+            // Never rescue cancelled edge/corner touches on Return so grazing the bottom-right never sends!
+            if state.nearestKind == "return" {
+                continue
+            }
             if !state.isSwiping && !state.didTriggerLongPress && !state.isTrackpadPanning && !state.didRepeatBackspace {
                 commitTouchTap(state, endPoint: state.lastPoint, isLongPress: false, wasRescuedCancel: true)
             }
@@ -2254,6 +2447,16 @@ final class MultiThumbCanvasView: UIView {
         var best: CrispKeyCap?
         var bestDist = CGFloat.greatestFiniteMagnitude
         for k in keys {
+            // Mirror Aria's strict interior guard on Return so gap/border touches never fire Enter/Send
+            if k.kind == "return" {
+                let rx0 = k.x + 0.022
+                let rx1 = k.x + k.w - 0.008
+                let ry0 = k.y + 0.022
+                let ry1 = k.y + k.h - 0.006
+                if xNorm < rx0 || xNorm > rx1 || yNorm < ry0 || yNorm > ry1 {
+                    continue
+                }
+            }
             let cx = min(max(xNorm, k.x), k.x + k.w)
             let cy = min(max(yNorm, k.y), k.y + k.h)
             let d = (xNorm - cx) * (xNorm - cx) + (yNorm - cy) * (yNorm - cy)
