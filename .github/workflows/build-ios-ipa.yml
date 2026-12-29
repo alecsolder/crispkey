@@ -14,17 +14,16 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Build Aria compiler
+      - name: Install Aria toolchain
         run: |
-          git clone --depth 1 https://github.com/AriaFallah/a.git /tmp/aria
-          cd /tmp/aria
-          ./x build
+          curl -fsSL https://arialang.fly.dev/install.sh | sh
+          "$HOME/.aria/bin/aria" version
 
       - name: Run Aria tests, fuzzing, SMT verify, and build iOS + JS targets
         run: |
           chmod +x scripts/build-ios-aria.sh scripts/build-web-aria.sh
-          ARIA_BIN=/tmp/aria/target/aria ./scripts/build-ios-aria.sh
-          ARIA_BIN=/tmp/aria/target/aria ./scripts/build-web-aria.sh /tmp/crispkey_aria.mjs
+          ARIA_BIN="$HOME/.aria/bin/aria" ./scripts/build-ios-aria.sh
+          ARIA_BIN="$HOME/.aria/bin/aria" ./scripts/build-web-aria.sh /tmp/crispkey_aria.mjs
 
       - name: Generate Xcode project and build unsigned keyboaard.ipa
         run: |
