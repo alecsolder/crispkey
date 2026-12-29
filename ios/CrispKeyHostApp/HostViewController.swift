@@ -34,7 +34,7 @@ final class HostViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "CrispKey (Aria Core)"
+        title = "keyboaard"
         view.backgroundColor = .systemGroupedBackground
 
         let stack = UIStackView()
@@ -49,7 +49,7 @@ final class HostViewController: UIViewController {
         banner.textColor = .secondaryLabel
         banner.text = """
         • Powered by Aria (aria-core): 25,000+ word POPCNT succinct trie, elliptical posture+travel touch model, anchored dynamic key targets, 2-word retroactive contextual beam, and DTW swipe.
-        • Enable in Settings → General → Keyboard → Keyboards → Add New Keyboard… → CrispKey (enable Allow Full Access for haptics & Typing Lab sync).
+        • Enable in Settings → General → Keyboard → Keyboards → Add New Keyboard… → keyboaard (enable Allow Full Access for haptics & Typing Lab sync).
         • Tap ↻ on the spacebar to cycle autocorrect; tap 123 → 🚩 to flag misses (long-press 🚩 for My Words & Lab switches); type ::fire: for inline emoji.
         """
         stack.addArrangedSubview(banner)

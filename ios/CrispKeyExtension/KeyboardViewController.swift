@@ -1658,7 +1658,7 @@ final class MultiThumbCanvasView: UIView {
                 let spaceLayer = makeKeycapLayer(frame: spaceFrame, fill: alphaFill)
                 let labelColor = UIColor(cgColor: textColor).withAlphaComponent(theme == .light ? 0.34 : 0.42)
                 let spaceTxt = makeCenteredTextLayer(
-                    text: "CrispKey",
+                    text: "keyboaard",
                     fontSize: 13,
                     weight: .medium,
                     color: labelColor,
@@ -1907,7 +1907,7 @@ final class MultiThumbCanvasView: UIView {
         case "backspace": return "⌫"
         case "symbols": return (layoutSnapshot?.symbols_mode ?? false) ? "ABC" : "123"
         case "globe": return "🌐"
-        case "space": return "CrispKey"
+        case "space": return "keyboaard"
         case "return": return returnKeyTitle(returnKeyType) ?? ""
         default: return key.label
         }
