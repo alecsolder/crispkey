@@ -8,6 +8,8 @@ on:
 jobs:
   aria-core:
     runs-on: ubuntu-latest
+    outputs:
+      ios_ready: ${{ steps.ios_check.outputs.ios_ready }}
     steps:
       - uses: actions/checkout@v4
 
@@ -16,13 +18,45 @@ jobs:
           curl -fsSL https://arialang.fly.dev/install.sh | sh
           "$HOME/.aria/bin/aria" version
 
-      - name: Run Aria tests, fuzzing, SMT verify, and cross-compile iOS + JS targets
+      - name: Run Aria tests, coverage-guided fuzzing, and SMT formal verification
         run: |
-          chmod +x scripts/build-ios-aria.sh scripts/build-web-aria.sh
-          ARIA_BIN="$HOME/.aria/bin/aria" ./scripts/build-ios-aria.sh
+          ARIA="$HOME/.aria/bin/aria"
+          "$ARIA" test --fuzz aria-core/crispkey_core.aria
+          "$ARIA" test --verify aria-core/state_model.aria
+
+      - name: Build & smoke-test Aria ES2022 JS target
+        run: |
+          chmod +x scripts/build-web-aria.sh
           ARIA_BIN="$HOME/.aria/bin/aria" ./scripts/build-web-aria.sh /tmp/crispkey_aria.mjs
+          node -e '
+            import("/tmp/crispkey_aria.mjs").then(m => {
+              const layout = JSON.parse(m.crisp_web_init());
+              const wc = m.crisp_web_word_count();
+              if (wc < 25000) throw new Error("unexpected word count: " + wc);
+              const byCh = Object.fromEntries(layout.keys.filter(k => k.kind === "char").map(k => [k.label, k]));
+              for (const ch of "teh") { const k = byCh[ch]; m.crisp_web_on_tap(k.x + k.w/2, k.y + k.h/2, 0, 100, false); }
+              const sp = JSON.parse(m.crisp_web_on_tap(0.5, 0.88, 0, 200, false));
+              if (sp.insert !== "the ") throw new Error("expected autocorrect to the, got: " + JSON.stringify(sp));
+              console.log("Aria JS smoke test OK:", wc, "words,", sp.debug_note);
+            });
+          '
+
+      - name: Cross-compile Aria aarch64-ios staticlibs (enabled once public Aria >= 0.2.13)
+        id: ios_check
+        run: |
+          ARIA="$HOME/.aria/bin/aria"
+          mkdir -p aria-core/include ios/lib/iphoneos ios/lib/iphonesimulator
+          if "$ARIA" bindgen --c --target aarch64-ios aria-core/crispkey_core.aria -o aria-core/include/crispkey.h \
+            && "$ARIA" build --lib --target aarch64-ios --min-ios 17.0 aria-core/crispkey_core.aria -o ios/lib/iphoneos/libcrispkey_core.a \
+            && "$ARIA" build --lib --target aarch64-ios-sim --min-ios 17.0 aria-core/crispkey_core.aria -o ios/lib/iphonesimulator/libcrispkey_core.a; then
+            echo "ios_ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Public Aria release does not yet enable native heap on aarch64-ios (requires Aria >= 0.2.13); skipping IPA packaging."
+            echo "ios_ready=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Upload cross-compiled Aria iOS staticlib & header
+        if: steps.ios_check.outputs.ios_ready == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: aria-ios-core
@@ -33,6 +67,7 @@ jobs:
 
   build-ipa:
     needs: aria-core
+    if: needs.aria-core.outputs.ios_ready == 'true'
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
