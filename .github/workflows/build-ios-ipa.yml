@@ -6,24 +6,45 @@ on:
     branches: [main]
 
 jobs:
-  build-ipa:
-    runs-on: macos-latest
+  aria-core:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
 
       - name: Install Aria toolchain
         run: |
           curl -fsSL https://arialang.fly.dev/install.sh | sh
           "$HOME/.aria/bin/aria" version
 
-      - name: Run Aria tests, fuzzing, SMT verify, and build iOS + JS targets
+      - name: Run Aria tests, fuzzing, SMT verify, and cross-compile iOS + JS targets
         run: |
           chmod +x scripts/build-ios-aria.sh scripts/build-web-aria.sh
           ARIA_BIN="$HOME/.aria/bin/aria" ./scripts/build-ios-aria.sh
           ARIA_BIN="$HOME/.aria/bin/aria" ./scripts/build-web-aria.sh /tmp/crispkey_aria.mjs
+
+      - name: Upload cross-compiled Aria iOS staticlib & header
+        uses: actions/upload-artifact@v4
+        with:
+          name: aria-ios-core
+          path: |
+            aria-core/include/crispkey.h
+            ios/lib/iphoneos/libcrispkey_core.a
+            ios/lib/iphonesimulator/libcrispkey_core.a
+
+  build-ipa:
+    needs: aria-core
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Aria iOS staticlib & header
+        uses: actions/download-artifact@v4
+        with:
+          name: aria-ios-core
+          path: .
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
 
       - name: Generate Xcode project and build unsigned keyboaard.ipa
         run: |
